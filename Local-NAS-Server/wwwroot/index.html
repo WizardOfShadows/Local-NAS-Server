@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101a2d">
+  <title>Локальный NAS-сервер</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+  <script src="/explorer.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Локальный NAS — главная">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" focusable="false"><path d="M5 8.5 16 3l11 5.5v15L16 29 5 23.5z"/><path d="M5 8.5 16 14l11-5.5M16 14v15M10 6l11 5.5"/></svg>
+        </span>
+        <span class="brand-copy"><strong>LOCAL NAS</strong><small>Локальное хранилище</small></span>
+      </a>
+      <div class="topbar-info">
+        <div class="server-summary" aria-live="polite">
+          <span class="summary-caption">Хранилище</span>
+          <strong id="storage-size">—</strong>
+          <span id="storage-file-count">Загрузка статистики…</span>
+        </div>
+        <div class="server-state"><span class="state-dot" id="state-dot"></span><span id="state-label">Подключено</span></div>
+      </div>
+    </header>
+
+    <div class="connection-banner" id="connection-banner" role="status" aria-live="assertive" hidden>
+      <span class="connection-symbol" aria-hidden="true">!</span>
+      <div><strong>Связь с сервером потеряна</strong><span>Повторная проверка через <b id="connection-countdown">5</b> сек.</span></div>
+    </div>
+
+    <main>
+      <section class="intro">
+        <div>
+          <p class="eyebrow">ПЕРЕДАЧА ФАЙЛОВ В ЛОКАЛЬНОЙ СЕТИ</p>
+          <h1>Ваши файлы. <span>Ваш NAS.</span></h1>
+          <p class="intro-copy">Загружайте файлы и папки, находите их в хранилище и скачивайте с любого устройства в сети.</p>
+        </div>
+        <div class="local-badge"><span aria-hidden="true">●</span> Только локальная сеть</div>
+      </section>
+
+      <div class="workspace-grid">
+        <section class="panel upload-panel" aria-labelledby="upload-title">
+          <div class="panel-heading">
+            <div><p class="eyebrow">ОТПРАВКА</p><h2 id="upload-title">Загрузить файлы</h2></div>
+            <span class="panel-step">01</span>
+          </div>
+          <div class="upload-destination"><span class="destination-mark" aria-hidden="true">↳</span><span>Папка назначения:</span><strong id="upload-target">/</strong></div>
+
+          <div class="picker-actions">
+            <button class="button button-primary" id="pick-files" type="button"><span aria-hidden="true">＋</span><span>Выбрать файлы</span></button>
+            <button class="button button-secondary" id="pick-folder" type="button"><span aria-hidden="true">▰</span><span>Добавить папку</span></button>
+            <input id="file-input" type="file" multiple hidden>
+            <input id="folder-input" type="file" webkitdirectory directory multiple hidden>
+          </div>
+
+          <div class="queue-summary">
+            <div><strong id="queue-count">0 файлов</strong><span id="queue-size">0 B</span></div>
+            <button class="text-button" id="clear-queue" type="button" disabled>Очистить всё</button>
+          </div>
+          <div class="selected-queue" id="selected-queue" aria-live="polite">
+            <div class="empty-state" id="selection-empty"><span class="empty-glyph" aria-hidden="true">↥</span><strong>Очередь пока пуста</strong><span>Выберите отдельные файлы или целую папку</span></div>
+          </div>
+          <button class="button button-upload" id="start-upload" type="button" disabled><span aria-hidden="true">↑</span> Начать загрузку</button>
+
+          <section class="upload-progress-panel" id="upload-progress-panel" aria-label="Общий прогресс загрузки" hidden>
+            <div class="progress-heading"><strong id="overall-percent">0%</strong><span id="transfer-volume">0 B / 0 B</span></div>
+            <div class="progress-track"><span id="overall-progress-fill"></span></div>
+            <div class="telemetry"><span>Скорость <b id="transfer-speed">—</b></span><span>Осталось <b id="transfer-eta">—</b></span></div>
+            <button class="text-button cancel-all" id="cancel-upload" type="button">Отменить очередь</button>
+          </section>
+        </section>
+
+        <section class="panel explorer-panel" aria-labelledby="explorer-title">
+          <div class="panel-heading explorer-heading">
+            <div><p class="eyebrow">ХРАНИЛИЩЕ</p><h2 id="explorer-title">Файлы на сервере</h2></div>
+            <span class="panel-step">02</span>
+          </div>
+          <div class="explorer-summary"><div><strong id="explorer-size">—</strong><span id="explorer-count">—</span></div><div class="explorer-actions"><button class="button button-secondary button-small" id="create-folder" type="button"><span aria-hidden="true">＋</span> Создать папку</button><button class="button button-icon" id="refresh-tree" type="button" title="Обновить" aria-label="Обновить">↻</button></div></div>
+          <nav class="breadcrumbs" id="breadcrumbs" aria-label="Путь в хранилище"></nav>
+          <div class="tree-container" id="tree-container">
+            <div class="tree-loading" id="tree-loading">Загрузка содержимого…</div>
+            <div class="file-tree" id="file-tree" role="tree" aria-label="Дерево файлов"></div>
+            <div class="empty-state tree-empty" id="tree-empty" hidden><span class="empty-glyph" aria-hidden="true">▱</span><strong>Здесь пока пусто</strong><span>Загрузите файлы или создайте папку</span></div>
+          </div>
+          <div class="explorer-footer"><span class="folder-legend" aria-hidden="true">▰</span> Выберите папку, чтобы задать её местом загрузки</div>
+        </section>
+      </div>
+
+      <section class="panel activity-panel" aria-labelledby="activity-title">
+        <div class="panel-heading activity-heading"><div><p class="eyebrow">ПЕРЕДАЧИ</p><h2 id="activity-title">Активность загрузок</h2></div><span class="activity-note" id="activity-count">Пока нет передач</span></div>
+        <div class="activity-list" id="activity-list"><div class="activity-empty">Здесь появятся активные и завершённые загрузки.</div></div>
+      </section>
+    </main>
+
+    <footer><span>Локальный NAS-сервер</span><span>Ваши данные остаются в вашей сети</span></footer>
+  </div>
+
+  <div class="modal-layer" id="modal-root" hidden></div>
+  <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>
