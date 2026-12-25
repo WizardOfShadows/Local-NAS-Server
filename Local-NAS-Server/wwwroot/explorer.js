@@ -49,7 +49,7 @@ function renderBreadcrumbs() {
     button.type = 'button';
     button.className = `breadcrumb-button${index === segments.length - 1 ? ' current' : ''}`;
     button.textContent = segments[index];
-    button.title = `Выбрать папку /${path}`;
+    button.title = `Select folder /${path}`;
     const selected = path;
     button.addEventListener('click', () => setSelectedPath(selected));
     container.append(button);
@@ -120,12 +120,12 @@ function renderItem(item) {
   const actions = document.createElement('div');
   actions.className = 'tree-actions';
   if (item.isDirectory) {
-    actions.append(createLinkAction('Скачать папку архивом ZIP', 'ZIP', `/api/zip?path=${encodeURIComponent(item.path)}`, 'zip-action'));
+    actions.append(createLinkAction('Download folder as a ZIP archive', 'ZIP', `/api/zip?path=${encodeURIComponent(item.path)}`, 'zip-action'));
   } else {
-    actions.append(createLinkAction('Скачать файл', '↓', `/api/download?path=${encodeURIComponent(item.path)}`));
+    actions.append(createLinkAction('Download file', '↓', `/api/download?path=${encodeURIComponent(item.path)}`));
   }
-  actions.append(createButtonAction('Переименовать', '✎', () => void renameItem(item)));
-  actions.append(createButtonAction('Удалить', '×', () => void deleteItem(item), 'danger'));
+  actions.append(createButtonAction('Rename', '✎', () => void renameItem(item)));
+  actions.append(createButtonAction('Delete', '×', () => void deleteItem(item), 'danger'));
   row.append(actions);
   node.append(row);
 
@@ -137,12 +137,12 @@ function renderItem(item) {
     if (!listing) {
       const loading = document.createElement('div');
       loading.className = 'tree-empty-child';
-      loading.textContent = 'Загрузка…';
+      loading.textContent = 'Loading…';
       children.append(loading);
     } else if (!listing.items.length) {
       const empty = document.createElement('div');
       empty.className = 'tree-empty-child';
-      empty.textContent = 'Папка пуста';
+      empty.textContent = 'Folder is empty';
       children.append(empty);
     } else {
       for (const child of listing.items) children.append(renderItem(child));
@@ -194,7 +194,7 @@ async function toggleFolder(path) {
   } catch (error) {
     expandedFolders.delete(path);
     renderTree();
-    window.NasApp.toast(`Не удалось открыть папку: ${error.message}`, 'error');
+    window.NasApp.toast(`Failed to open the folder: ${error.message}`, 'error');
   }
 }
 
@@ -242,7 +242,7 @@ async function refreshTree() {
       explorerElements.tree.replaceChildren();
       explorerElements.treeEmpty.hidden = false;
     }
-    window.NasApp.toast(`Не удалось обновить хранилище: ${error.message}`, 'error');
+    window.NasApp.toast(`Failed to refresh storage: ${error.message}`, 'error');
   }
 }
 
@@ -258,13 +258,13 @@ function replacePathPrefix(path, oldPath, newPath) {
 
 async function createFolder() {
   const result = await window.NasApp.showModal({
-    title: 'Создать папку',
-    description: `Новая папка будет создана в «/${selectedPath}».`,
-    input: { value: '', placeholder: 'Название папки', label: 'Название папки' },
-    validate: name => window.NasApp.isValidName(name) ? '' : 'Введите корректное имя без недопустимых символов и точки в начале.',
+    title: 'New folder',
+    description: `The new folder will be created in "/${selectedPath}".`,
+    input: { value: '', placeholder: 'Folder name', label: 'Folder name' },
+    validate: name => window.NasApp.isValidName(name) ? '' : 'Enter a valid name without invalid characters and with no leading dot.',
     buttons: [
-      { label: 'Отмена', action: 'cancel', style: 'secondary' },
-      { label: 'Создать', action: 'confirm', style: 'primary', primary: true }
+      { label: 'Cancel', action: 'cancel', style: 'secondary' },
+      { label: 'Create', action: 'confirm', style: 'primary', primary: true }
     ]
   });
   if (result?.action !== 'confirm') return;
@@ -272,21 +272,21 @@ async function createFolder() {
     await window.NasApp.postJson('/api/folders', { parentPath: selectedPath, name: result.value });
     if (selectedPath) expandedFolders.add(selectedPath);
     await refreshTree();
-    window.NasApp.toast(`Папка «${result.value}» создана.`, 'success');
+    window.NasApp.toast(`Folder "${result.value}" created.`, 'success');
   } catch (error) {
-    await showActionError('Не удалось создать папку', error);
+    await showActionError('Failed to create the folder', error);
   }
 }
 
 async function renameItem(item) {
   const result = await window.NasApp.showModal({
-    title: 'Переименовать',
-    description: `Текущее имя: ${item.name}`,
-    input: { value: item.name, placeholder: 'Новое имя', label: 'Новое имя' },
-    validate: name => window.NasApp.isValidName(name) ? '' : 'Введите корректное имя без недопустимых символов и точки в начале.',
+    title: 'Rename',
+    description: `Current name: ${item.name}`,
+    input: { value: item.name, placeholder: 'New name', label: 'New name' },
+    validate: name => window.NasApp.isValidName(name) ? '' : 'Enter a valid name without invalid characters and with no leading dot.',
     buttons: [
-      { label: 'Отмена', action: 'cancel', style: 'secondary' },
-      { label: 'Сохранить', action: 'confirm', style: 'primary', primary: true }
+      { label: 'Cancel', action: 'cancel', style: 'secondary' },
+      { label: 'Save', action: 'confirm', style: 'primary', primary: true }
     ]
   });
   if (result?.action !== 'confirm' || result.value === item.name) return;
@@ -301,22 +301,22 @@ async function renameItem(item) {
       window.NasApp.setUploadPath(selectedPath);
     }
     await refreshTree();
-    window.NasApp.toast('Имя объекта изменено.', 'success');
+    window.NasApp.toast('Item renamed.', 'success');
   } catch (error) {
-    await showActionError('Не удалось переименовать', error);
+    await showActionError('Failed to rename', error);
   }
 }
 
 async function deleteItem(item) {
   const description = item.isDirectory
-    ? `Папка «/${item.path}» и всё её содержимое будут удалены без возможности восстановления.`
-    : `Файл «/${item.path}» будет удалён без возможности восстановления.`;
+    ? `The folder "/${item.path}" and all its contents will be deleted permanently.`
+    : `The file "/${item.path}" will be deleted permanently.`;
   const result = await window.NasApp.showModal({
-    title: item.isDirectory ? 'Удалить папку?' : 'Удалить файл?',
+    title: item.isDirectory ? 'Delete folder?' : 'Delete file?',
     description,
     buttons: [
-      { label: 'Отмена', action: 'cancel', style: 'secondary' },
-      { label: 'Удалить', action: 'confirm', style: 'danger', primary: true }
+      { label: 'Cancel', action: 'cancel', style: 'secondary' },
+      { label: 'Delete', action: 'confirm', style: 'danger', primary: true }
     ]
   });
   if (result?.action !== 'confirm') return;
@@ -332,17 +332,17 @@ async function deleteItem(item) {
       }
     }
     await refreshTree();
-    window.NasApp.toast('Объект удалён.', 'success');
+    window.NasApp.toast('Item deleted.', 'success');
   } catch (error) {
-    await showActionError('Не удалось удалить объект', error);
+    await showActionError('Failed to delete the item', error);
   }
 }
 
 async function showActionError(title, error) {
   await window.NasApp.showModal({
     title,
-    description: error?.message || 'Произошла ошибка при выполнении операции.',
-    buttons: [{ label: 'Закрыть', action: 'close', style: 'primary', primary: true }]
+    description: error?.message || 'An error occurred while performing the operation.',
+    buttons: [{ label: 'Close', action: 'close', style: 'primary', primary: true }]
   });
 }
 

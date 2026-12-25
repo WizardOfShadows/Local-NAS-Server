@@ -100,7 +100,7 @@ public sealed class FileStorageService : IFileStorage
         var directory = ResolvePath(normalized);
         if (!Directory.Exists(directory))
         {
-            throw new StorageException(StatusCodes.Status404NotFound, "Папка не найдена.");
+            throw new StorageException(StatusCodes.Status404NotFound, "Folder not found.");
         }
 
         var items = new List<StorageItem>();
@@ -149,7 +149,7 @@ public sealed class FileStorageService : IFileStorage
             var normalized = NormalizeRelativePath(path);
             if (normalized.Length == 0)
             {
-                throw new StorageException(StatusCodes.Status400BadRequest, "Путь к файлу не может быть пустым.");
+                throw new StorageException(StatusCodes.Status400BadRequest, "File path cannot be empty.");
             }
 
             var fullPath = ResolvePath(normalized);
@@ -198,18 +198,18 @@ public sealed class FileStorageService : IFileStorage
     {
         if (expectedSize < 0)
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Некорректный размер файла.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "Invalid file size.");
         }
 
         if (!IsValidSha256(expectedSha256))
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Некорректная контрольная сумма файла.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "Invalid file checksum.");
         }
 
         var normalized = NormalizeRelativePath(targetPath);
         if (normalized.Length == 0)
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Путь к файлу не может быть пустым.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "File path cannot be empty.");
         }
 
         var destination = ResolvePath(normalized);
@@ -220,7 +220,7 @@ public sealed class FileStorageService : IFileStorage
 
         if (Directory.Exists(destination))
         {
-            throw new StorageException(StatusCodes.Status409Conflict, "По этому пути уже находится папка.");
+            throw new StorageException(StatusCodes.Status409Conflict, "A folder already exists at this path.");
         }
 
         var temporaryPath = Path.Combine(destinationDirectory, $".upload-{Guid.NewGuid():N}.tmp");
@@ -250,7 +250,7 @@ public sealed class FileStorageService : IFileStorage
                     received += read;
                     if (received > expectedSize)
                     {
-                        throw new StorageException(StatusCodes.Status413PayloadTooLarge, "Размер переданного файла превышает ожидаемый.");
+                        throw new StorageException(StatusCodes.Status413PayloadTooLarge, "The received file size exceeds the expected one.");
                     }
 
                     hash.AppendData(buffer, 0, read);
@@ -262,21 +262,21 @@ public sealed class FileStorageService : IFileStorage
 
             if (received != expectedSize)
             {
-                throw new StorageException(StatusCodes.Status422UnprocessableEntity, "Размер файла не совпадает с исходным.");
+                throw new StorageException(StatusCodes.Status422UnprocessableEntity, "File size does not match the original.");
             }
 
             var actualHash = hash.GetHashAndReset();
             var expectedHash = Convert.FromHexString(expectedSha256);
             if (!CryptographicOperations.FixedTimeEquals(expectedHash, actualHash))
             {
-                throw new StorageException(StatusCodes.Status422UnprocessableEntity, "Контрольная сумма файла не совпадает.");
+                throw new StorageException(StatusCodes.Status422UnprocessableEntity, "File checksum does not match.");
             }
 
             actualSha256 = Convert.ToHexString(actualHash).ToLowerInvariant();
             destination = ResolvePath(normalized);
             if (Directory.Exists(destination))
             {
-                throw new StorageException(StatusCodes.Status409Conflict, "По этому пути уже находится папка.");
+                throw new StorageException(StatusCodes.Status409Conflict, "A folder already exists at this path.");
             }
 
             File.Move(temporaryPath, destination, true);
@@ -295,13 +295,13 @@ public sealed class FileStorageService : IFileStorage
         var parent = ResolvePath(NormalizeRelativePath(parentPath));
         if (!Directory.Exists(parent))
         {
-            throw new StorageException(StatusCodes.Status404NotFound, "Родительская папка не найдена.");
+            throw new StorageException(StatusCodes.Status404NotFound, "Parent folder not found.");
         }
 
         var target = Path.Combine(parent, safeName);
         if (File.Exists(target) || Directory.Exists(target))
         {
-            throw new StorageException(StatusCodes.Status409Conflict, "Объект с таким именем уже существует.");
+            throw new StorageException(StatusCodes.Status409Conflict, "An item with this name already exists.");
         }
 
         Directory.CreateDirectory(target);
@@ -312,13 +312,13 @@ public sealed class FileStorageService : IFileStorage
         var normalized = NormalizeRelativePath(relativePath);
         if (normalized.Length == 0)
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Корневую папку нельзя переименовать.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "The root folder cannot be renamed.");
         }
 
         var source = ResolvePath(normalized);
         if (!File.Exists(source) && !Directory.Exists(source))
         {
-            throw new StorageException(StatusCodes.Status404NotFound, "Объект не найден.");
+            throw new StorageException(StatusCodes.Status404NotFound, "Item not found.");
         }
 
         var target = Path.Combine(Path.GetDirectoryName(source) ?? _root, ValidateName(newName));
@@ -331,7 +331,7 @@ public sealed class FileStorageService : IFileStorage
 
         if (File.Exists(target) || Directory.Exists(target))
         {
-            throw new StorageException(StatusCodes.Status409Conflict, "Объект с таким именем уже существует.");
+            throw new StorageException(StatusCodes.Status409Conflict, "An item with this name already exists.");
         }
 
         if (Directory.Exists(source))
@@ -351,7 +351,7 @@ public sealed class FileStorageService : IFileStorage
         var normalized = NormalizeRelativePath(relativePath);
         if (normalized.Length == 0)
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Корневую папку нельзя удалить.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "The root folder cannot be deleted.");
         }
 
         var fullPath = ResolvePath(normalized);
@@ -365,7 +365,7 @@ public sealed class FileStorageService : IFileStorage
         }
         else
         {
-            throw new StorageException(StatusCodes.Status404NotFound, "Объект не найден.");
+            throw new StorageException(StatusCodes.Status404NotFound, "Item not found.");
         }
     }
 
@@ -374,7 +374,7 @@ public sealed class FileStorageService : IFileStorage
         var fullPath = ResolvePath(NormalizeRelativePath(relativePath));
         if (!File.Exists(fullPath))
         {
-            throw new StorageException(StatusCodes.Status404NotFound, "Файл не найден.");
+            throw new StorageException(StatusCodes.Status404NotFound, "File not found.");
         }
 
         return new FileStream(
@@ -392,7 +392,7 @@ public sealed class FileStorageService : IFileStorage
         var directory = ResolvePath(normalized);
         if (!Directory.Exists(directory))
         {
-            throw new StorageException(StatusCodes.Status404NotFound, "Папка не найдена.");
+            throw new StorageException(StatusCodes.Status404NotFound, "Folder not found.");
         }
 
         var archiveRootName = Path.GetFileName(directory);
@@ -570,7 +570,7 @@ public sealed class FileStorageService : IFileStorage
             current = Path.Combine(current, segment);
             if (File.Exists(current) && !Directory.Exists(current))
             {
-                throw new StorageException(StatusCodes.Status409Conflict, "Часть пути уже занята файлом.");
+                throw new StorageException(StatusCodes.Status409Conflict, "A part of the path is occupied by a file.");
             }
 
             if (!Directory.Exists(current))
@@ -580,7 +580,7 @@ public sealed class FileStorageService : IFileStorage
 
             if ((GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
             {
-                throw new StorageException(StatusCodes.Status400BadRequest, "Символические ссылки внутри хранилища запрещены.");
+                throw new StorageException(StatusCodes.Status400BadRequest, "Symbolic links inside the storage are not allowed.");
             }
         }
     }
@@ -591,7 +591,7 @@ public sealed class FileStorageService : IFileStorage
         var fullPath = normalized.Length == 0 ? _root : Path.GetFullPath(Path.Combine(_root, normalized));
         if (!string.Equals(fullPath, _root, PathComparison) && !fullPath.StartsWith(_rootPrefix, PathComparison))
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Путь выходит за пределы хранилища.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "The path points outside the storage.");
         }
 
         var current = _root;
@@ -604,7 +604,7 @@ public sealed class FileStorageService : IFileStorage
             {
                 if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
                 {
-                    throw new StorageException(StatusCodes.Status400BadRequest, "Символические ссылки внутри хранилища запрещены.");
+                    throw new StorageException(StatusCodes.Status400BadRequest, "Symbolic links inside the storage are not allowed.");
                 }
             }
             catch (FileNotFoundException)
@@ -627,7 +627,7 @@ public sealed class FileStorageService : IFileStorage
 
         if (Path.IsPathRooted(relativePath) || relativePath.StartsWith('/') || relativePath.StartsWith('\\'))
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Абсолютные пути запрещены.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "Absolute paths are not allowed.");
         }
 
         var segments = relativePath.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -635,7 +635,7 @@ public sealed class FileStorageService : IFileStorage
         {
             if (segment is "." or "..")
             {
-                throw new StorageException(StatusCodes.Status400BadRequest, "Недопустимый путь.");
+                throw new StorageException(StatusCodes.Status400BadRequest, "Invalid path.");
             }
 
             _ = ValidateName(segment);
@@ -655,13 +655,13 @@ public sealed class FileStorageService : IFileStorage
             || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
             || name.Any(character => character < 32 || "<>:\"/\\|?*".Contains(character)))
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Имя содержит недопустимые символы.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "The name contains invalid characters.");
         }
 
         var stem = name.Split('.')[0];
         if (ReservedWindowsNames.Contains(stem))
         {
-            throw new StorageException(StatusCodes.Status400BadRequest, "Это имя зарезервировано системой.");
+            throw new StorageException(StatusCodes.Status400BadRequest, "This name is reserved by the system.");
         }
 
         return name;

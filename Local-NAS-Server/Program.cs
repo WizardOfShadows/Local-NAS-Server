@@ -51,7 +51,7 @@ app.Use(async (context, next) =>
         }
 
         context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-        await context.Response.WriteAsJsonAsync(new { error = "Внутренняя ошибка сервера." }, context.RequestAborted);
+        await context.Response.WriteAsJsonAsync(new { error = "Internal server error." }, context.RequestAborted);
     }
 });
 
@@ -83,7 +83,7 @@ app.MapPut("/api/upload", async (HttpContext context, IFileStorage fileStorage) 
     var hashHeader = context.Request.Headers["X-File-Sha256"].ToString();
     if (!long.TryParse(sizeHeader, NumberStyles.None, CultureInfo.InvariantCulture, out var size))
     {
-        throw new StorageException(StatusCodes.Status400BadRequest, "Не указан корректный размер файла.");
+        throw new StorageException(StatusCodes.Status400BadRequest, "A valid file size is missing.");
     }
 
     var path = context.Request.Query["path"].ToString();
@@ -119,7 +119,7 @@ app.MapGet("/api/preview", (HttpContext context, IFileStorage fileStorage) =>
     var contentType = GetImageContentType(path);
     if (contentType is null)
     {
-        throw new StorageException(StatusCodes.Status415UnsupportedMediaType, "Этот файл нельзя показать как изображение.");
+        throw new StorageException(StatusCodes.Status415UnsupportedMediaType, "This file cannot be displayed as an image.");
     }
 
     return Results.File(fileStorage.OpenRead(path), contentType, enableRangeProcessing: true);
@@ -172,12 +172,12 @@ Console.CancelKeyPress += (_, eventArgs) =>
     {
         while (!shutdownRequested.Task.IsCompleted)
         {
-            Console.Write("Вы точно хотите остановить сервер? (Y/N): ");
+            Console.Write("Are you sure you want to stop the server? (Y/N): ");
             var answer = Console.ReadLine()?.Trim();
             if (string.Equals(answer, "Y", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(answer, "YES", StringComparison.OrdinalIgnoreCase))
             {
-                Console.WriteLine("Сервер корректно останавливается...");
+                Console.WriteLine("Stopping the server gracefully...");
                 shutdownRequested.TrySetResult();
                 break;
             }
@@ -185,11 +185,11 @@ Console.CancelKeyPress += (_, eventArgs) =>
             if (string.Equals(answer, "N", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(answer, "NO", StringComparison.OrdinalIgnoreCase))
             {
-                Console.WriteLine("Остановка отменена. Сервер продолжает работу.");
+                Console.WriteLine("Stop cancelled. The server keeps running.");
                 break;
             }
 
-            Console.WriteLine("Неверный ввод. Введите Y или N.");
+            Console.WriteLine("Invalid input. Enter Y or N.");
         }
     }
     finally
@@ -200,13 +200,13 @@ Console.CancelKeyPress += (_, eventArgs) =>
 
 await app.StartAsync();
 var lanAddress = GetLanAddress();
-Console.WriteLine("Локальный NAS-сервер запущен по HTTP.");
+Console.WriteLine("Local NAS Server is running over HTTP.");
 Console.WriteLine(lanAddress is null
-    ? "Сетевой IPv4-адрес не найден; проверьте подключение к локальной сети."
-    : $"Подключение из локальной сети: http://{lanAddress}:8080");
-Console.WriteLine("На этом ПК: http://127.0.0.1:8080");
-Console.WriteLine($"Папка хранилища: {storage.RootPath}");
-Console.WriteLine("Для остановки нажмите Ctrl+C.");
+    ? "No network IPv4 address found; check your local network connection."
+    : $"From the local network: http://{lanAddress}:8080");
+Console.WriteLine("On this PC: http://127.0.0.1:8080");
+Console.WriteLine($"Storage folder: {storage.RootPath}");
+Console.WriteLine("Press Ctrl+C to stop.");
 
 await shutdownRequested.Task;
 await app.StopAsync();

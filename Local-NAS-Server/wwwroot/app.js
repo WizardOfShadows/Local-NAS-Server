@@ -22,10 +22,12 @@ const elements = {
   connectionCountdown: document.querySelector('#connection-countdown'),
   stateDot: document.querySelector('#state-dot'),
   stateLabel: document.querySelector('#state-label'),
+  themeToggle: document.querySelector('#theme-toggle'),
   modalRoot: document.querySelector('#modal-root'),
   toastContainer: document.querySelector('#toast-container')
 };
 
+const THEME_STORAGE_KEY = 'nas-theme';
 const imageExtensions = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'svg', 'ico']);
 const wordExtensions = new Set(['doc', 'docx', 'odt', 'rtf']);
 const sheetExtensions = new Set(['xls', 'xlsx', 'csv', 'ods']);
@@ -69,29 +71,24 @@ function formatBytes(bytes) {
   return `${value.toFixed(unitIndex === 0 || value >= 100 ? 0 : 1).replace(/\.0$/, '')} ${units[unitIndex]}`;
 }
 
-function plural(count, one, few, many) {
-  const lastTwo = count % 100;
-  const last = count % 10;
-  if (lastTwo >= 11 && lastTwo <= 14) return many;
-  if (last === 1) return one;
-  if (last >= 2 && last <= 4) return few;
-  return many;
+function plural(count, one, many) {
+  return count === 1 ? one : many;
 }
 
 function fileCountText(count) {
-  return `${count} ${plural(count, 'файл', 'файла', 'файлов')}`;
+  return `${count} ${plural(count, 'file', 'files')}`;
 }
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return '—';
   const value = Math.ceil(seconds);
-  if (value < 60) return `${value} сек.`;
+  if (value < 60) return `${value} s`;
   const minutes = Math.floor(value / 60);
   const remainingSeconds = value % 60;
-  if (minutes < 60) return remainingSeconds ? `${minutes} мин. ${remainingSeconds} сек.` : `${minutes} мин.`;
+  if (minutes < 60) return remainingSeconds ? `${minutes} m ${remainingSeconds} s` : `${minutes} m`;
   const hours = Math.floor(minutes / 60);
   const remainingMinutes = minutes % 60;
-  return remainingMinutes ? `${hours} ч. ${remainingMinutes} мин.` : `${hours} ч.`;
+  return remainingMinutes ? `${hours} h ${remainingMinutes} m` : `${hours} h`;
 }
 
 function makeFileIcon(name, previewUrl = null) {
@@ -241,7 +238,7 @@ function showModal(options) {
       input.value = options.input.value || '';
       input.placeholder = options.input.placeholder || '';
       input.maxLength = 255;
-      input.setAttribute('aria-label', options.input.label || 'Имя');
+      input.setAttribute('aria-label', options.input.label || 'Name');
       card.append(input);
       error = document.createElement('p');
       error.className = 'modal-error';
@@ -260,7 +257,7 @@ function showModal(options) {
       layer.replaceChildren();
       resolve(result);
     };
-    const buttons = options.buttons?.length ? options.buttons : [{ label: 'Закрыть', action: 'close', style: 'secondary' }];
+    const buttons = options.buttons?.length ? options.buttons : [{ label: 'Close', action: 'close', style: 'secondary' }];
     for (const buttonOptions of buttons) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -313,7 +310,7 @@ function apiRequest(url, options = {}) {
       try { payload = JSON.parse(text); } catch { payload = { error: text }; }
     }
     if (!response.ok) {
-      const error = new Error(payload?.error || `Ошибка сервера (${response.status}).`);
+      const error = new Error(payload?.error || `Server error (${response.status}).`);
       error.status = response.status;
       throw error;
     }
@@ -348,11 +345,11 @@ async function addQueueEntry(entry) {
   const duplicate = queueByPath.get(key);
   if (duplicate) {
     const result = await showModal({
-      title: 'Файл уже есть в очереди',
-      description: `Файл «${entry.relativePath}» уже выбран. Заменить его новым файлом?`,
+      title: 'File already in the queue',
+      description: `The file "${entry.relativePath}" is already selected. Replace it with the new file?`,
       buttons: [
-        { label: 'Не добавлять', action: 'cancel', style: 'secondary' },
-        { label: 'Заменить', action: 'replace', style: 'warning', primary: true }
+        { label: "Don't add", action: 'cancel', style: 'secondary' },
+        { label: 'Replace', action: 'replace', style: 'warning', primary: true }
       ]
     });
     if (result?.action !== 'replace') {
@@ -374,8 +371,8 @@ async function addFiles(fileList) {
     await addQueueEntry(createQueueEntry(file, relativePath));
     added++;
   }
-  if (added === 0 && fileList.length) toast('Скрытые файлы не добавляются в хранилище.', 'error');
-  else if (added) toast(`Добавлено: ${fileCountText(added)}.`, 'success', 2500);
+  if (added === 0 && fileList.length) toast('Hidden files are not added to storage.', 'error');
+  else if (added) toast(`Added: ${fileCountText(added)}.`, 'success', 2500);
 }
 
 async function addFolderFiles(fileList) {
@@ -401,11 +398,11 @@ async function addFolderFiles(fileList) {
     const existing = queueEntries.filter(entry => entry.folderName === folderName);
     if (existing.length) {
       const result = await showModal({
-        title: 'Папка уже выбрана',
-        description: `Заменить содержимое папки «${folderName}» в очереди новым выбором?`,
+        title: 'Folder already selected',
+        description: `Replace the contents of folder "${folderName}" in the queue with the new selection?`,
         buttons: [
-          { label: 'Оставить прежнюю', action: 'cancel', style: 'secondary' },
-          { label: 'Заменить содержимое', action: 'replace', style: 'warning', primary: true }
+          { label: 'Keep current', action: 'cancel', style: 'secondary' },
+          { label: 'Replace contents', action: 'replace', style: 'warning', primary: true }
         ]
       });
       if (result?.action !== 'replace') continue;
@@ -420,9 +417,9 @@ async function addFolderFiles(fileList) {
     }
   }
 
-  if (skipped) toast(`Пропущено скрытых или неподдерживаемых элементов: ${skipped}.`, 'info');
-  if (groups.size) toast(`Добавлено папок: ${groups.size}.`, 'success', 2500);
-  else if (!skipped) toast('В выбранной папке нет файлов для добавления.', 'info');
+  if (skipped) toast(`Skipped hidden or unsupported items: ${skipped}.`, 'info');
+  if (groups.size) toast(`Folders added: ${groups.size}.`, 'success', 2500);
+  else if (!skipped) toast('The selected folder has no files to add.', 'info');
 }
 
 function removeQueueEntry(id) {
@@ -464,8 +461,8 @@ function createQueueFileRow(entry) {
   remove.type = 'button';
   remove.className = 'remove-button';
   remove.textContent = '×';
-  remove.title = 'Удалить из очереди';
-  remove.setAttribute('aria-label', `Удалить ${entry.file.name} из очереди`);
+  remove.title = 'Remove from queue';
+  remove.setAttribute('aria-label', `Remove ${entry.file.name} from the queue`);
   remove.addEventListener('click', () => cancelOrRemoveEntry(entry.id));
   row.append(remove);
   return row;
@@ -481,13 +478,13 @@ function renderQueue() {
   elements.startUpload.disabled = queueEntries.length === 0 || isUploading;
   elements.pickFiles.disabled = isUploading;
   elements.pickFolder.disabled = isUploading;
-  elements.pickFiles.querySelector('span:last-child').textContent = queueEntries.length ? 'Добавить ещё файлы' : 'Выбрать файлы';
-  elements.pickFolder.querySelector('span:last-child').textContent = queueEntries.length ? 'Добавить ещё папку' : 'Выбрать папку';
+  elements.pickFiles.querySelector('span:last-child').textContent = queueEntries.length ? 'Add more files' : 'Select files';
+  elements.pickFolder.querySelector('span:last-child').textContent = queueEntries.length ? 'Add another folder' : 'Add folder';
 
   if (!queueEntries.length) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.innerHTML = '<span class="empty-glyph" aria-hidden="true">↥</span><strong>Очередь пока пуста</strong><span>Выберите отдельные файлы или целую папку</span>';
+    empty.innerHTML = '<span class="empty-glyph" aria-hidden="true">↥</span><strong>The queue is empty</strong><span>Select individual files or a whole folder</span>';
     container.append(empty);
     return;
   }
@@ -511,7 +508,7 @@ function renderQueue() {
     toggle.className = 'queue-group-toggle';
     const collapsed = groupCollapsed.has(folderName);
     toggle.textContent = collapsed ? '▶' : '▼';
-    toggle.setAttribute('aria-label', collapsed ? 'Развернуть папку' : 'Свернуть папку');
+    toggle.setAttribute('aria-label', collapsed ? 'Expand folder' : 'Collapse folder');
     const filesContainer = document.createElement('div');
     filesContainer.className = 'queue-files';
     filesContainer.hidden = collapsed;
@@ -527,13 +524,13 @@ function renderQueue() {
     const groupSize = entries.reduce((sum, entry) => sum + entry.file.size, 0);
     const meta = document.createElement('span');
     meta.className = 'group-meta';
-    meta.textContent = `${entries.length} ф. · ${formatBytes(groupSize)}`;
+    meta.textContent = `${fileCountText(entries.length)} · ${formatBytes(groupSize)}`;
     const removeGroup = document.createElement('button');
     removeGroup.type = 'button';
     removeGroup.className = 'remove-button';
     removeGroup.textContent = '×';
-    removeGroup.title = 'Удалить всю папку из очереди';
-    removeGroup.setAttribute('aria-label', `Удалить папку ${folderName} из очереди`);
+    removeGroup.title = 'Remove the whole folder from the queue';
+    removeGroup.setAttribute('aria-label', `Remove folder ${folderName} from the queue`);
     removeGroup.addEventListener('click', () => cancelOrRemoveGroup(folderName));
     header.append(label, meta, removeGroup);
     for (const entry of entries) filesContainer.append(createQueueFileRow(entry));
@@ -608,7 +605,7 @@ function updateFolderProgressElement(group) {
   const row = group.summaryElement;
   if (!row) return;
   const stats = calculateFolderProgress(group);
-  row.querySelector('.activity-folder-meta').textContent = `${stats.completed}/${stats.count} файлов · ${formatBytes(stats.transferred)} / ${formatBytes(stats.totalBytes)}`;
+  row.querySelector('.activity-folder-meta').textContent = `${stats.completed}/${stats.count} files · ${formatBytes(stats.transferred)} / ${formatBytes(stats.totalBytes)}`;
   row.querySelector('.activity-folder-percent').textContent = `${stats.percent}%`;
   row.querySelector('.activity-folder-progress span').style.width = `${stats.percent}%`;
 }
@@ -638,7 +635,7 @@ function createFolderActivitySummary(group) {
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'activity-cancel';
-    cancel.textContent = 'Отменить папку';
+    cancel.textContent = 'Cancel folder';
     cancel.addEventListener('click', () => void cancelOrRemoveGroup(group.name));
     heading.append(cancel);
   }
@@ -653,14 +650,14 @@ function createFolderActivitySummary(group) {
 }
 
 const activityLabels = {
-  queued: 'В очереди',
-  preparing: 'Проверка целостности',
-  uploading: 'Загрузка',
-  paused: 'Ожидание соединения',
-  done: 'Завершено',
-  skipped: 'Пропущен',
-  error: 'Ошибка',
-  cancelled: 'Отменено'
+  queued: 'In queue',
+  preparing: 'Verifying integrity',
+  uploading: 'Uploading',
+  paused: 'Waiting for connection',
+  done: 'Completed',
+  skipped: 'Skipped',
+  error: 'Error',
+  cancelled: 'Cancelled'
 };
 
 function recordPercent(record) {
@@ -722,7 +719,7 @@ function createActivityRecordRow(record) {
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'activity-cancel';
-    cancel.textContent = 'Отменить';
+    cancel.textContent = 'Cancel';
     cancel.addEventListener('click', () => cancelRecord(record));
     side.append(cancel);
   }
@@ -736,11 +733,11 @@ function renderActivity() {
   const container = elements.activityList;
   container.replaceChildren();
   const visible = activityRecords.slice(-60);
-  elements.activityCount.textContent = activityRecords.length ? `${activityRecords.length} ${plural(activityRecords.length, 'передача', 'передачи', 'передач')}` : 'Пока нет передач';
+  elements.activityCount.textContent = activityRecords.length ? `${activityRecords.length} ${plural(activityRecords.length, 'transfer', 'transfers')}` : 'No transfers yet';
   if (!visible.length) {
     const empty = document.createElement('div');
     empty.className = 'activity-empty';
-    empty.textContent = 'Здесь появятся активные и завершённые загрузки.';
+    empty.textContent = 'Active and completed uploads will appear here.';
     container.append(empty);
     return;
   }
@@ -790,11 +787,11 @@ function updateGlobalProgress() {
   if (transferStartedAt && sentBytes > 0) {
     const elapsed = Math.max(0.5, (Date.now() - transferStartedAt) / 1000);
     const speed = sentBytes / elapsed;
-    elements.transferSpeed.textContent = `${formatBytes(speed)}/с`;
+    elements.transferSpeed.textContent = `${formatBytes(speed)}/s`;
     elements.transferEta.textContent = formatDuration((transferTotalBytes - sentBytes) / speed);
   } else {
     elements.transferSpeed.textContent = '—';
-    elements.transferEta.textContent = sentBytes >= transferTotalBytes ? '0 сек.' : '—';
+    elements.transferEta.textContent = sentBytes >= transferTotalBytes ? '0 s' : '—';
   }
 }
 
@@ -833,11 +830,11 @@ async function cancelOrRemoveGroup(folderName) {
   const records = activeBatch.filter(item => item.entry.folderName === folderName && !['done', 'skipped', 'error', 'cancelled'].includes(item.state));
   if (records.length) {
     const result = await showModal({
-      title: 'Отменить загрузку папки?',
-      description: `Будут отменены ещё не завершённые файлы папки «${folderName}».`,
+      title: 'Cancel folder upload?',
+      description: `Files in the folder "${folderName}" that are not finished yet will be cancelled.`,
       buttons: [
-        { label: 'Оставить', action: 'cancel', style: 'secondary' },
-        { label: 'Отменить папку', action: 'confirm', style: 'danger', primary: true }
+        { label: 'Keep', action: 'cancel', style: 'secondary' },
+        { label: 'Cancel folder', action: 'confirm', style: 'danger', primary: true }
       ]
     });
     if (result?.action !== 'confirm') return;
@@ -980,7 +977,7 @@ async function hashFile(file, signal, onProgress) {
   const hash = createSha256();
   let loaded = 0;
   const checkCancelled = () => {
-    if (signal.aborted) throw new DOMException('Операция отменена.', 'AbortError');
+    if (signal.aborted) throw new DOMException('Operation cancelled.', 'AbortError');
   };
 
   if (typeof file.stream === 'function') {
@@ -1043,18 +1040,18 @@ function uploadWithProgress(record) {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(payload);
       } else {
-        const error = new Error(payload.error || `Ошибка передачи (${xhr.status}).`);
+        const error = new Error(payload.error || `Transfer failed (${xhr.status}).`);
         error.status = xhr.status;
         reject(error);
       }
     }, { once: true });
     xhr.addEventListener('error', () => {
       record.xhr = null;
-      reject(new Error('Соединение прервано во время передачи.'));
+      reject(new Error('Connection lost during the transfer.'));
     }, { once: true });
     xhr.addEventListener('abort', () => {
       record.xhr = null;
-      const error = new DOMException('Передача отменена.', 'AbortError');
+      const error = new DOMException('Transfer cancelled.', 'AbortError');
       reject(error);
     }, { once: true });
     xhr.send(record.file);
@@ -1079,7 +1076,7 @@ function markOffline() {
   isOnline = false;
   document.body.classList.add('is-offline');
   elements.connectionBanner.hidden = false;
-  elements.stateLabel.textContent = 'Нет связи';
+  elements.stateLabel.textContent = 'Offline';
   if (currentRecord && currentRecord.state === 'uploading') {
     currentRecord.cancelReason = 'offline';
     currentRecord.state = 'paused';
@@ -1095,7 +1092,7 @@ function markOnline() {
   isOnline = true;
   document.body.classList.remove('is-offline');
   elements.connectionBanner.hidden = true;
-  elements.stateLabel.textContent = 'Подключено';
+  elements.stateLabel.textContent = 'Connected';
   const record = pausedRecord;
   if (record?.sha256) {
     reconnectCheck = verifyInterruptedRecord(record);
@@ -1111,7 +1108,7 @@ async function verifyInterruptedRecord(record) {
       finishRecord(record);
     }
   } catch (error) {
-    if (isOnline) toast(`Не удалось сверить файл после восстановления связи: ${error.message}`, 'error');
+    if (isOnline) toast(`Could not verify the file after connection was restored: ${error.message}`, 'error');
   } finally {
     if (pausedRecord === record) pausedRecord = null;
   }
@@ -1279,7 +1276,7 @@ async function uploadRecord(record) {
         record.state = 'error';
         record.errorMessage = error.message;
         updateActivityElement(record);
-        toast(`${record.entry.relativePath}: не удалось передать файл после 3 попыток. ${error.message}`, 'error', 6500);
+        toast(`${record.entry.relativePath}: failed to transfer the file after 3 attempts. ${error.message}`, 'error', 6500);
         return false;
       }
       record.state = 'queued';
@@ -1328,15 +1325,15 @@ async function startUpload() {
     let skipConflicts = false;
     if (conflicts.length) {
       const displayItems = conflicts.slice(0, 250).map(record => record.targetPath);
-      if (conflicts.length > displayItems.length) displayItems.push(`…и ещё ${conflicts.length - displayItems.length}`);
+      if (conflicts.length > displayItems.length) displayItems.push(`…and ${conflicts.length - displayItems.length} more`);
       const result = await showModal({
-        title: 'Файлы уже существуют',
-        description: `Найдено совпадений: ${conflicts.length}. Выберите действие для существующих файлов.`,
+        title: 'Files already exist',
+        description: `Found ${conflicts.length} matches. Choose an action for the existing files.`,
         items: displayItems,
         buttons: [
-          { label: 'Отмена', action: 'cancel', style: 'secondary' },
-          { label: 'Пропустить существующие', action: 'skip', style: 'secondary' },
-          { label: 'Перезаписать', action: 'overwrite', style: 'warning', primary: true }
+          { label: 'Cancel', action: 'cancel', style: 'secondary' },
+          { label: 'Skip existing', action: 'skip', style: 'secondary' },
+          { label: 'Overwrite', action: 'overwrite', style: 'warning', primary: true }
         ]
       });
       if (result?.action === 'cancel') {
@@ -1370,7 +1367,7 @@ async function startUpload() {
     }
   } catch (error) {
     if (isOnline) {
-      const message = error.message || 'Не удалось подготовить загрузку.';
+      const message = error.message || 'Failed to prepare the upload.';
       for (const record of activeBatch) {
         if (record.state === 'queued' || record.state === 'preparing') {
           record.state = 'error';
@@ -1422,7 +1419,38 @@ function isValidName(name) {
   return !/[<>:"/\\|?*\u0000-\u001f]/.test(name);
 }
 
+function applyTheme(theme, persist = false) {
+  const isDark = theme === 'dark';
+  if (isDark) document.documentElement.dataset.theme = 'dark';
+  else delete document.documentElement.dataset.theme;
+
+  const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
+  elements.themeToggle.setAttribute('aria-pressed', String(isDark));
+  elements.themeToggle.setAttribute('aria-label', label);
+  elements.themeToggle.title = label;
+
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeColorMeta) themeColorMeta.setAttribute('content', isDark ? '#0b1220' : '#101a2d');
+
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage failures (private mode or disabled storage).
+    }
+  }
+}
+
 function initUploadUi() {
+  applyTheme(document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
+  elements.themeToggle.addEventListener('click', () => {
+    const nextTheme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(nextTheme, true);
+  });
+  window.addEventListener('storage', event => {
+    if (event.key !== THEME_STORAGE_KEY && event.key !== null) return;
+    applyTheme(event.newValue === 'dark' ? 'dark' : 'light');
+  });
   elements.pickFiles.addEventListener('click', () => elements.fileInput.click());
   elements.pickFolder.addEventListener('click', () => elements.folderInput.click());
   elements.fileInput.addEventListener('change', async () => {
@@ -1435,11 +1463,11 @@ function initUploadUi() {
   });
   elements.clearQueue.addEventListener('click', async () => {
     const result = await showModal({
-      title: 'Очистить очередь?',
-      description: `Будут удалены выбранные файлы (${queueEntries.length}) из очереди отправки.`,
+      title: 'Clear the queue?',
+      description: `Selected files (${queueEntries.length}) will be removed from the upload queue.`,
       buttons: [
-        { label: 'Оставить', action: 'cancel', style: 'secondary' },
-        { label: 'Очистить всё', action: 'confirm', style: 'danger', primary: true }
+        { label: 'Keep', action: 'cancel', style: 'secondary' },
+        { label: 'Clear all', action: 'confirm', style: 'danger', primary: true }
       ]
     });
     if (result?.action === 'confirm') {
