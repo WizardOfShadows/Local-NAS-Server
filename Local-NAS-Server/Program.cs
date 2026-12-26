@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -26,6 +27,22 @@ builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = Tim
 await using var app = builder.Build();
 var storage = app.Services.GetRequiredService<IFileStorage>();
 storage.Initialize();
+
+// Lightweight HTTP access log: one structured console line per completed request.
+// Placed first so that 4xx/5xx responses are logged as well; the status code is read in finally.
+app.Use(async (context, next) =>
+{
+    var stopwatch = Stopwatch.StartNew();
+    try
+    {
+        await next();
+    }
+    finally
+    {
+        stopwatch.Stop();
+        RequestLogger.Write(context, stopwatch.ElapsedMilliseconds);
+    }
+});
 
 app.Use(async (context, next) =>
 {
@@ -80,6 +97,7 @@ app.MapPut("/api/upload", async (HttpContext context, IFileStorage fileStorage) 
     }
 
     var sizeHeader = context.Request.Headers["X-File-Size"].ToString();
+    // The client checksum header is optional now; the server always computes SHA-256 while streaming.
     var hashHeader = context.Request.Headers["X-File-Sha256"].ToString();
     if (!long.TryParse(sizeHeader, NumberStyles.None, CultureInfo.InvariantCulture, out var size))
     {
@@ -87,7 +105,11 @@ app.MapPut("/api/upload", async (HttpContext context, IFileStorage fileStorage) 
     }
 
     var path = context.Request.Query["path"].ToString();
-    var result = await fileStorage.SaveUploadAsync(path, context.Request.Body, size, hashHeader, context.RequestAborted);
+    // overwrite=true allows silent retransmissions of the same file without hitting 409 Conflict.
+    var overwrite = bool.TryParse(context.Request.Query["overwrite"], out var overwriteFlag) && overwriteFlag;
+    var result = await fileStorage.SaveUploadAsync(
+        path, context.Request.Body, size, string.IsNullOrEmpty(hashHeader) ? null : hashHeader, overwrite, context.RequestAborted);
+    context.Response.Headers["X-File-Sha256"] = result.Sha256;
     return Results.Ok(result);
 });
 
@@ -265,6 +287,93 @@ internal sealed class ManualHostLifetime : IHostLifetime
     public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+/// <summary>
+/// Writes one colorized console line per HTTP request after the response completes.
+/// </summary>
+internal static class RequestLogger
+{
+    // Serializes console writes so lines from parallel requests never interleave.
+    private static readonly object SyncRoot = new();
+
+    // Endpoints polled automatically by the UI every few seconds; logged only when something goes wrong.
+    private static readonly string[] SilentSuccessEndpoints = ["/api/health", "/api/stats"];
+
+    public static void Write(HttpContext context, long elapsedMilliseconds)
+    {
+        var statusCode = context.Response.StatusCode;
+        if (statusCode < 400 && IsSilentEndpoint(context.Request.Path))
+        {
+            return;
+        }
+
+        var reasonPhrase = GetReasonPhrase(statusCode);
+        var target = context.Request.QueryString.HasValue
+            ? $"{context.Request.Path}{context.Request.QueryString}"
+            : context.Request.Path.ToString();
+        var line = $"[{DateTime.Now:HH:mm:ss}] {GetClientAddress(context)} {context.Request.Method} {target} -> {statusCode} {reasonPhrase} ({elapsedMilliseconds} ms)";
+
+        lock (SyncRoot)
+        {
+            var previousColor = Console.ForegroundColor;
+            try
+            {
+                Console.ForegroundColor = GetStatusColor(statusCode);
+                Console.WriteLine(line);
+            }
+            finally
+            {
+                Console.ForegroundColor = previousColor;
+            }
+        }
+    }
+
+    private static bool IsSilentEndpoint(PathString path) =>
+        SilentSuccessEndpoints.Any(endpoint => string.Equals(path.Value, endpoint, StringComparison.OrdinalIgnoreCase));
+
+    // Standard HTTP reason phrases (ReasonPhrases is not a public API in ASP.NET Core; Kestrel omits
+    // reason phrases for HTTP/2+, so the console logger maps them locally).
+    private static readonly Dictionary<int, string> ReasonPhraseMap = new()
+    {
+        [200] = "OK", [201] = "Created", [202] = "Accepted", [204] = "No Content", [206] = "Partial Content",
+        [301] = "Moved Permanently", [302] = "Found", [304] = "Not Modified", [307] = "Temporary Redirect", [308] = "Permanent Redirect",
+        [400] = "Bad Request", [401] = "Unauthorized", [403] = "Forbidden", [404] = "Not Found",
+        [405] = "Method Not Allowed", [406] = "Not Acceptable", [408] = "Request Timeout", [409] = "Conflict",
+        [410] = "Gone", [411] = "Length Required", [412] = "Precondition Failed", [413] = "Payload Too Large",
+        [414] = "URI Too Long", [415] = "Unsupported Media Type", [416] = "Range Not Satisfiable",
+        [422] = "Unprocessable Entity", [429] = "Too Many Requests",
+        [500] = "Internal Server Error", [501] = "Not Implemented", [502] = "Bad Gateway",
+        [503] = "Service Unavailable", [504] = "Gateway Timeout"
+    };
+
+    private static string GetReasonPhrase(int statusCode) =>
+        ReasonPhraseMap.TryGetValue(statusCode, out var phrase) ? phrase : $"Status {statusCode}";
+
+    private static string GetClientAddress(HttpContext context)
+    {
+        var address = context.Connection.RemoteIpAddress;
+        if (address is null)
+        {
+            return "-";
+        }
+
+        // Normalize IPv4-mapped IPv6 addresses such as ::ffff:192.168.1.42 to plain IPv4.
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        return address.ToString();
+    }
+
+    private static ConsoleColor GetStatusColor(int statusCode) => statusCode switch
+    {
+        < 300 => ConsoleColor.Green,
+        < 400 => ConsoleColor.Gray,
+        < 500 => ConsoleColor.Yellow,
+        _ => ConsoleColor.Red
+    };
 }
 
 public sealed record ConflictRequest(IReadOnlyList<string>? Paths);

@@ -106,7 +106,13 @@
       </div>
 
       <section class="panel activity-panel" aria-labelledby="activity-title">
-        <div class="panel-heading activity-heading"><div><p class="eyebrow">TRANSFERS</p><h2 id="activity-title">Upload activity</h2></div><span class="activity-note" id="activity-count">No transfers yet</span></div>
+        <div class="panel-heading activity-heading">
+          <div><p class="eyebrow">TRANSFERS</p><h2 id="activity-title">Upload activity</h2></div>
+          <div class="activity-heading-side">
+            <span class="activity-note" id="activity-count">No transfers yet</span>
+            <button class="text-button clear-activity" id="clear-activity" type="button" title="Clear the upload activity list" aria-label="Clear the upload activity list" hidden>Clear</button>
+          </div>
+        </div>
         <div class="activity-list" id="activity-list"><div class="activity-empty">Active and completed uploads will appear here.</div></div>
       </section>
     </main>

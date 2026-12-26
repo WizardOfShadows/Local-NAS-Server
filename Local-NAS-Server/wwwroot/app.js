@@ -18,6 +18,7 @@ const elements = {
   cancelUpload: document.querySelector('#cancel-upload'),
   activityList: document.querySelector('#activity-list'),
   activityCount: document.querySelector('#activity-count'),
+  clearActivity: document.querySelector('#clear-activity'),
   connectionBanner: document.querySelector('#connection-banner'),
   connectionCountdown: document.querySelector('#connection-countdown'),
   stateDot: document.querySelector('#state-dot'),
@@ -49,9 +50,13 @@ let cancelAllRequested = false;
 let activeBatch = [];
 let currentRecord = null;
 let pausedRecord = null;
-let reconnectCheck = Promise.resolve();
 let transferStartedAt = 0;
 let transferTotalBytes = 0;
+
+// Maximum number of silent integrity retries when the server hash differs from the client hash.
+const MAX_VERIFY_RETRIES = 3;
+// Screen Wake Lock handle kept while an upload session is running.
+let screenWakeLock = null;
 
 function createId() {
   localIdCounter++;
@@ -206,6 +211,15 @@ function showModal(options) {
     card.setAttribute('aria-modal', 'true');
     card.setAttribute('aria-labelledby', 'modal-title');
 
+    if (options.icon === 'success') {
+      // Green/mint success badge shown on informational dialogs such as "Upload complete".
+      const icon = document.createElement('div');
+      icon.className = 'modal-success-icon';
+      icon.innerHTML = '<svg viewBox="0 0 24 24" focusable="false" aria-hidden="true"><path d="m5.5 12.6 4.2 4.2 8.8-9.3"/></svg>';
+      card.append(icon);
+      card.classList.add('modal-card-centered');
+    }
+
     const title = document.createElement('h3');
     title.id = 'modal-title';
     title.textContent = options.title;
@@ -216,6 +230,13 @@ function showModal(options) {
       description.className = 'modal-description';
       description.textContent = options.description;
       card.append(description);
+    }
+
+    if (options.summary) {
+      const summary = document.createElement('p');
+      summary.className = 'modal-summary';
+      summary.textContent = options.summary;
+      card.append(summary);
     }
 
     if (options.items?.length) {
@@ -252,11 +273,18 @@ function showModal(options) {
     const finish = result => {
       if (settled) return;
       settled = true;
+      layer.removeEventListener('click', onBackdropClick);
       document.removeEventListener('keydown', onKeyDown);
       layer.hidden = true;
       layer.replaceChildren();
       resolve(result);
     };
+    // Optional dismissal by clicking the dimmed backdrop (used for informational dialogs).
+    function onBackdropClick(event) {
+      if (!options.dismissOnBackdrop || event.target !== layer) return;
+      finish({ action: 'close', value: input?.value ?? null });
+    }
+    if (options.dismissOnBackdrop) layer.addEventListener('click', onBackdropClick);
     const buttons = options.buttons?.length ? options.buttons : [{ label: 'Close', action: 'close', style: 'secondary' }];
     for (const buttonOptions of buttons) {
       const button = document.createElement('button');
@@ -550,13 +578,13 @@ function createActivityRecord(entry, batchId) {
     fileName: entry.file.name,
     targetPath: joinPaths(currentUploadPath, entry.relativePath),
     size: entry.file.size,
-    sha256: null,
+    clientSha256: null,
     state: 'queued',
     progress: 0,
     transferred: 0,
     attempts: 0,
     xhr: null,
-    hashController: null,
+    hashWorker: null,
     cancelReason: null,
     activityElement: null,
     folderGroup: null
@@ -590,7 +618,7 @@ function calculateFolderProgress(group) {
     if (record.state === 'done' || record.state === 'skipped') {
       transferred += record.size;
       completed++;
-    } else if (record.state === 'uploading') {
+    } else if (record.state === 'uploading' || record.state === 'verifying') {
       transferred += record.transferred;
     }
     if (record.state !== 'done' && record.state !== 'skipped') allCompleted = false;
@@ -652,8 +680,9 @@ function createFolderActivitySummary(group) {
 const activityLabels = {
   queued: 'In queue',
   preparing: 'Verifying integrity',
-  uploading: 'Uploading',
-  paused: 'Waiting for connection',
+  uploading: 'Uploading…',
+  verifying: 'Verifying…',
+  paused: 'Paused (waiting for connection)…',
   done: 'Completed',
   skipped: 'Skipped',
   error: 'Error',
@@ -715,7 +744,7 @@ function createActivityRecordRow(record) {
   const percent = document.createElement('span');
   percent.className = 'activity-percent';
   side.append(volume, percent);
-  if (['queued', 'preparing', 'uploading', 'paused'].includes(record.state)) {
+  if (['queued', 'preparing', 'uploading', 'verifying', 'paused'].includes(record.state)) {
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'activity-cancel';
@@ -734,6 +763,7 @@ function renderActivity() {
   container.replaceChildren();
   const visible = activityRecords.slice(-60);
   elements.activityCount.textContent = activityRecords.length ? `${activityRecords.length} ${plural(activityRecords.length, 'transfer', 'transfers')}` : 'No transfers yet';
+  updateClearActivityButton();
   if (!visible.length) {
     const empty = document.createElement('div');
     empty.className = 'activity-empty';
@@ -849,7 +879,7 @@ function cancelRecord(record) {
   record.cancelReason = 'file';
   record.state = 'cancelled';
   record.xhr?.abort();
-  record.hashController?.abort();
+  stopClientHashWorker(record);
   removeRecordFromQueue(record);
   releaseRecordFile(record);
   renderActivity();
@@ -862,153 +892,71 @@ function cancelAllUploads() {
   if (currentRecord) {
     currentRecord.cancelReason = 'all';
     currentRecord.xhr?.abort();
-    currentRecord.hashController?.abort();
+    stopClientHashWorker(currentRecord);
   }
   elements.cancelUpload.disabled = true;
 }
 
-function createSha256() {
-  const constants = new Uint32Array([
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-  ]);
-  const state = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
-  const buffer = new Uint8Array(64);
-  let bufferLength = 0;
-  let totalBytes = 0n;
-
-  function rotateRight(value, count) {
-    return (value >>> count) | (value << (32 - count));
-  }
-
-  function processBlock(bytes, offset) {
-    const words = new Uint32Array(64);
-    const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 64);
-    for (let index = 0; index < 16; index++) words[index] = view.getUint32(index * 4, false);
-    for (let index = 16; index < 64; index++) {
-      const x = words[index - 15];
-      const y = words[index - 2];
-      const sigma0 = rotateRight(x, 7) ^ rotateRight(x, 18) ^ (x >>> 3);
-      const sigma1 = rotateRight(y, 17) ^ rotateRight(y, 19) ^ (y >>> 10);
-      words[index] = (words[index - 16] + sigma0 + words[index - 7] + sigma1) >>> 0;
-    }
-
-    let a = state[0];
-    let b = state[1];
-    let c = state[2];
-    let d = state[3];
-    let e = state[4];
-    let f = state[5];
-    let g = state[6];
-    let h = state[7];
-    for (let index = 0; index < 64; index++) {
-      const sum1 = rotateRight(e, 6) ^ rotateRight(e, 11) ^ rotateRight(e, 25);
-      const choose = (e & f) ^ (~e & g);
-      const temp1 = (h + sum1 + choose + constants[index] + words[index]) >>> 0;
-      const sum0 = rotateRight(a, 2) ^ rotateRight(a, 13) ^ rotateRight(a, 22);
-      const majority = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (sum0 + majority) >>> 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-    state[0] = (state[0] + a) >>> 0;
-    state[1] = (state[1] + b) >>> 0;
-    state[2] = (state[2] + c) >>> 0;
-    state[3] = (state[3] + d) >>> 0;
-    state[4] = (state[4] + e) >>> 0;
-    state[5] = (state[5] + f) >>> 0;
-    state[6] = (state[6] + g) >>> 0;
-    state[7] = (state[7] + h) >>> 0;
-  }
-
-  function update(data) {
-    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    totalBytes += BigInt(bytes.byteLength);
-    let offset = 0;
-    if (bufferLength) {
-      const copied = Math.min(64 - bufferLength, bytes.length);
-      buffer.set(bytes.subarray(0, copied), bufferLength);
-      bufferLength += copied;
-      offset += copied;
-      if (bufferLength === 64) {
-        processBlock(buffer, 0);
-        bufferLength = 0;
-      }
-    }
-    while (offset + 64 <= bytes.length) {
-      processBlock(bytes, offset);
-      offset += 64;
-    }
-    if (offset < bytes.length) {
-      buffer.set(bytes.subarray(offset), 0);
-      bufferLength = bytes.length - offset;
-    }
-  }
-
-  function digestHex() {
-    const paddingLength = bufferLength < 56 ? 64 : 128;
-    const tail = new Uint8Array(paddingLength);
-    tail.set(buffer.subarray(0, bufferLength));
-    tail[bufferLength] = 0x80;
-    const bitLength = totalBytes * 8n;
-    const view = new DataView(tail.buffer);
-    view.setUint32(paddingLength - 8, Number((bitLength >> 32n) & 0xffffffffn), false);
-    view.setUint32(paddingLength - 4, Number(bitLength & 0xffffffffn), false);
-    for (let offset = 0; offset < paddingLength; offset += 64) processBlock(tail, offset);
-    return [...state].map(value => value.toString(16).padStart(8, '0')).join('');
-  }
-
-  return { update, digestHex };
+// Scheduling delay based on MessageChannel instead of setTimeout/setInterval, because browsers
+// aggressively throttle timers in background tabs (e.g. when a mobile screen is locked).
+function untimedDelay(milliseconds) {
+  return new Promise(resolve => {
+    const startedAt = performance.now();
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      const remaining = milliseconds - (performance.now() - startedAt);
+      if (remaining > 0) channel.port2.postMessage(null);
+      else resolve();
+    };
+    channel.port2.postMessage(null);
+  });
 }
 
-async function hashFile(file, signal, onProgress) {
-  const hash = createSha256();
-  let loaded = 0;
-  const checkCancelled = () => {
-    if (signal.aborted) throw new DOMException('Operation cancelled.', 'AbortError');
-  };
+// Starts the client-side SHA-256 computation in a Web Worker so it runs in parallel with the
+// upload itself and never blocks the UI thread. Resolves with a lowercase hex digest.
+function startClientHashWorker(record) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const worker = new Worker('/hash-worker.js');
+    record.hashWorker = worker;
 
-  if (typeof file.stream === 'function') {
-    const reader = file.stream().getReader();
-    const cancelReader = () => { void reader.cancel(); };
-    signal.addEventListener('abort', cancelReader, { once: true });
+    const settleWith = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      record.hashCancel = null;
+      stopClientHashWorker(record);
+      callback(value);
+    };
+    // External cancellation rejects the pending promise instead of leaving it dangling forever.
+    record.hashCancel = () => settleWith(reject, new DOMException('Operation cancelled.', 'AbortError'));
+
+    worker.addEventListener('message', event => {
+      const data = event.data || {};
+      if (data.type === 'done') settleWith(resolve, String(data.sha256 || '').toLowerCase());
+      else if (data.type === 'error') settleWith(reject, new Error(data.message || 'Failed to compute the checksum.'));
+    });
+    worker.addEventListener('error', () => {
+      settleWith(reject, new Error('The hash worker stopped unexpectedly.'));
+    });
+
     try {
-      while (true) {
-        checkCancelled();
-        const { done, value } = await reader.read();
-        if (done) break;
-        hash.update(value);
-        loaded += value.byteLength;
-        onProgress(loaded);
-      }
-    } finally {
-      signal.removeEventListener('abort', cancelReader);
-      reader.releaseLock();
+      worker.postMessage({ file: record.file });
+    } catch (error) {
+      settleWith(reject, error instanceof Error ? error : new Error(String(error)));
     }
-  } else {
-    const chunkSize = 1024 * 1024;
-    while (loaded < file.size) {
-      checkCancelled();
-      const chunk = await file.slice(loaded, Math.min(file.size, loaded + chunkSize)).arrayBuffer();
-      hash.update(new Uint8Array(chunk));
-      loaded += chunk.byteLength;
-      onProgress(loaded);
-    }
+  });
+}
+
+// Terminates the client hashing worker of a record and rejects its pending promise, if any.
+function stopClientHashWorker(record) {
+  if (!record) return;
+  const cancel = record.hashCancel;
+  record.hashCancel = null;
+  if (cancel) cancel(); // No-op when the promise has already settled.
+  if (record.hashWorker) {
+    try { record.hashWorker.terminate(); } catch { /* The worker may already be gone. */ }
+    record.hashWorker = null;
   }
-  checkCancelled();
-  return hash.digestHex();
 }
 
 function setRecordState(record, state) {
@@ -1021,9 +969,9 @@ function uploadWithProgress(record) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     record.xhr = xhr;
-    xhr.open('PUT', `/api/upload?path=${encodeURIComponent(record.targetPath)}`);
+    // overwrite=true keeps silent integrity retries and re-transmissions from hitting 409 Conflict.
+    xhr.open('PUT', `/api/upload?path=${encodeURIComponent(record.targetPath)}&overwrite=true`);
     xhr.setRequestHeader('X-File-Size', String(record.size));
-    xhr.setRequestHeader('X-File-Sha256', record.sha256);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.responseType = 'json';
     xhr.upload.addEventListener('progress', event => {
@@ -1093,31 +1041,19 @@ function markOnline() {
   document.body.classList.remove('is-offline');
   elements.connectionBanner.hidden = true;
   elements.stateLabel.textContent = 'Connected';
-  const record = pausedRecord;
-  if (record?.sha256) {
-    reconnectCheck = verifyInterruptedRecord(record);
-  }
 }
 
-async function verifyInterruptedRecord(record) {
-  try {
-    const result = await postJson('/api/verify', {
-      files: [{ path: record.targetPath, size: record.size, sha256: record.sha256 }]
-    });
-    if (result?.[0]?.matches && record.state === 'paused' && !record.cancelReason) {
-      finishRecord(record);
-    }
-  } catch (error) {
-    if (isOnline) toast(`Could not verify the file after connection was restored: ${error.message}`, 'error');
-  } finally {
-    if (pausedRecord === record) pausedRecord = null;
-  }
+// Re-checks server availability immediately when the tab becomes visible again or the browser reports connectivity.
+async function probeConnection() {
+  const healthy = await pingServer();
+  if (healthy) markOnline();
+  else markOffline();
 }
 
+// Waits until the connection is restored or the queue cancellation is requested. Uses a MessageChannel-based
+// delay so the upload loop keeps working in background tabs where browsers throttle timers aggressively.
 async function waitForConnection() {
-  while (!isOnline && !cancelAllRequested) await new Promise(resolve => window.setTimeout(resolve, 300));
-  if (cancelAllRequested) return false;
-  await reconnectCheck;
+  while (!isOnline && !cancelAllRequested) await untimedDelay(500);
   return isOnline && !cancelAllRequested;
 }
 
@@ -1144,6 +1080,7 @@ function finishRecord(record) {
   record.progress = 1;
   record.cancelReason = null;
   record.xhr = null;
+  stopClientHashWorker(record);
   if (pausedRecord === record) pausedRecord = null;
   removeRecordFromQueue(record);
   releaseRecordFile(record);
@@ -1161,41 +1098,9 @@ function resetRecordForRetry(record) {
   updateGlobalProgress();
 }
 
-async function prepareRecord(record) {
-  record.hashController = new AbortController();
-  record.state = 'preparing';
-  record.progress = 0;
-  record.transferred = 0;
-  updateActivityElement(record);
-  try {
-    record.sha256 = await hashFile(record.file, record.hashController.signal, loaded => {
-      record.progress = record.size > 0 ? loaded / record.size : 1;
-      updateActivityElement(record);
-    });
-    record.progress = 0;
-    record.hashController = null;
-    setRecordState(record, 'queued');
-    return true;
-  } catch (error) {
-    record.hashController = null;
-    if (record.cancelReason === 'file') {
-      record.state = 'cancelled';
-      removeRecordFromQueue(record);
-      releaseRecordFile(record);
-      updateActivityElement(record);
-      return false;
-    }
-    if (record.cancelReason === 'all' || cancelAllRequested) {
-      record.state = 'queued';
-      record.progress = 0;
-      updateActivityElement(record);
-      return false;
-    }
-    if (error instanceof DOMException && error.name === 'AbortError') return false;
-    throw error;
-  }
-}
-
+// Uploads a single record and verifies integrity by comparing the SHA-256 computed by the server during
+// streaming with the client hash calculated in parallel inside a Web Worker. A hash mismatch triggers silent
+// retries (up to MAX_VERIFY_RETRIES) that never notify the user until all attempts are exhausted.
 async function uploadRecord(record) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     if (record.state === 'done') return true;
@@ -1203,6 +1108,7 @@ async function uploadRecord(record) {
     if (!await waitForConnection()) return false;
     if (record.state === 'done') return true;
     currentRecord = record;
+    stopClientHashWorker(record); // Make sure no leftover worker from a previous attempt is running.
     record.cancelReason = null;
     record.attempts = attempt;
     record.transferred = 0;
@@ -1210,12 +1116,59 @@ async function uploadRecord(record) {
     setRecordState(record, 'uploading');
     if (!transferStartedAt) transferStartedAt = Date.now();
 
+    // The client hash is computed in parallel with the upload itself.
+    const clientHashPromise = startClientHashWorker(record);
     try {
-      await uploadWithProgress(record);
+      let verified = false;
+      for (let verifyAttempt = 0; !verified && verifyAttempt <= MAX_VERIFY_RETRIES; verifyAttempt++) {
+        if (verifyAttempt > 0) {
+          // Silent integrity retry: reset progress and re-send the file with overwrite. No toast is shown.
+          record.transferred = 0;
+          record.progress = 0;
+          setRecordState(record, 'uploading');
+        }
+
+        const payload = await uploadWithProgress(record);
+        // The whole body has been delivered; show "Verifying…" while waiting for the worker digest.
+        record.transferred = record.size;
+        record.progress = 1;
+        setRecordState(record, 'verifying');
+        const serverSha256 = String(payload?.sha256 || '').toLowerCase();
+        let clientSha256 = null;
+        try {
+          clientSha256 = (await clientHashPromise) || null;
+        } catch {
+          // The hash worker failed; trust the server-accepted result without a comparison.
+          clientSha256 = null;
+        }
+        if (clientSha256) record.clientSha256 = clientSha256;
+
+        if (!serverSha256 || !clientSha256 || serverSha256 === clientSha256) {
+          verified = true;
+          break;
+        }
+      }
+
+      stopClientHashWorker(record);
+      // A cancellation during verification must not resurrect the record as completed.
+      if (record.state === 'cancelled' || record.cancelReason === 'file' || cancelAllRequested) {
+        currentRecord = null;
+        return false;
+      }
+      if (!verified) {
+        record.state = 'error';
+        record.errorMessage = 'Integrity check failed.';
+        updateActivityElement(record);
+        toast(`${record.entry.relativePath}: integrity check still failed after ${MAX_VERIFY_RETRIES} retries.`, 'error', 6500);
+        currentRecord = null;
+        return false;
+      }
+
       finishRecord(record);
       currentRecord = null;
       return true;
     } catch (error) {
+      stopClientHashWorker(record); // Avoid leaking the worker on error paths.
       currentRecord = null;
       if (record.cancelReason === 'file') {
         record.state = 'cancelled';
@@ -1233,6 +1186,7 @@ async function uploadRecord(record) {
         return false;
       }
       if (record.cancelReason === 'offline' || !isOnline) {
+        // Connection dropped in the background: keep the queue intact and wait for recovery.
         record.cancelReason = null;
         record.state = 'paused';
         record.transferred = 0;
@@ -1247,7 +1201,9 @@ async function uploadRecord(record) {
         return false;
       }
 
-      if (!error.status && error.name !== 'AbortError' && !await pingServer()) {
+      // Network failure while the tab is active: offline immediately when the browser says so, or when the ping fails.
+      const serverUnreachable = !error.status && error.name !== 'AbortError' && (!navigator.onLine || !(await pingServer()));
+      if (serverUnreachable) {
         record.cancelReason = null;
         record.state = 'paused';
         record.transferred = 0;
@@ -1283,10 +1239,63 @@ async function uploadRecord(record) {
       record.transferred = 0;
       record.progress = 0;
       updateActivityElement(record);
-      await new Promise(resolve => window.setTimeout(resolve, attempt * 500));
+      // Short backoff (1 s -> 2 s) that survives background-tab timer throttling.
+      await untimedDelay(1000 * (2 ** (attempt - 1)));
     }
   }
   return false;
+}
+
+// Requests a Screen Wake Lock so the mobile screen stays on during an active upload. The API is only
+// available in secure contexts (localhost/HTTPS); failures are ignored silently.
+async function requestScreenWakeLock() {
+  try {
+    if (!('wakeLock' in navigator) || screenWakeLock || document.visibilityState !== 'visible') return;
+    screenWakeLock = await navigator.wakeLock.request('screen');
+    screenWakeLock.addEventListener('release', () => { screenWakeLock = null; });
+  } catch {
+    // Wake Lock unavailable or denied (e.g. plain HTTP on a LAN address); uploads continue without it.
+    screenWakeLock = null;
+  }
+}
+
+// Releases the Screen Wake Lock right after the upload finishes or is cancelled.
+function releaseScreenWakeLock() {
+  if (!screenWakeLock) return;
+  try { void screenWakeLock.release(); } catch { /* Already released by the browser. */ }
+  screenWakeLock = null;
+}
+
+// Guards against an accidental page close/refresh while an upload is running.
+function preventAccidentalUnload(event) {
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+// Shows the "Upload complete" notification modal after a fully successful, non-cancelled session.
+function showUploadCompletionNotice() {
+  if (cancelAllRequested || !activeBatch.length) return;
+  const completedCount = activeBatch.filter(record => ['done', 'skipped'].includes(record.state)).length;
+  if (completedCount !== activeBatch.length) return; // Partial failure: keep the standard error indicators.
+  if (!elements.modalRoot.hidden) return; // Never stack on top of another open modal dialog.
+  const uploaded = activeBatch.filter(record => record.state === 'done');
+  if (!uploaded.length) return;
+  const totalBytes = uploaded.reduce((sum, record) => sum + record.size, 0);
+  const skippedCount = activeBatch.length - uploaded.length;
+  const summary = `${fileCountText(uploaded.length)} · ${formatBytes(totalBytes)}` + (skippedCount ? ` · ${skippedCount} already existed` : '');
+  void showModal({
+    icon: 'success',
+    title: 'Upload complete',
+    description: 'All data has been uploaded successfully.',
+    summary,
+    dismissOnBackdrop: true,
+    buttons: [{ label: 'OK', action: 'close', style: 'primary', primary: true }]
+  });
+}
+
+// The Clear button is only shown when there are records to remove and no upload session is running.
+function updateClearActivityButton() {
+  elements.clearActivity.hidden = isUploading || activityRecords.length === 0;
 }
 
 async function startUpload() {
@@ -1296,6 +1305,8 @@ async function startUpload() {
   transferStartedAt = 0;
   elements.cancelUpload.disabled = false;
   elements.progressPanel.hidden = false;
+  void requestScreenWakeLock(); // Keep the mobile screen awake for the whole session.
+  window.addEventListener('beforeunload', preventAccidentalUnload);
   const batchId = createId();
   activeBatch = queueEntries.map(entry => createActivityRecord(entry, batchId));
   createFolderProgressGroups(activeBatch, batchId);
@@ -1306,15 +1317,8 @@ async function startUpload() {
   updateGlobalProgress();
 
   try {
-    for (const record of activeBatch) {
-      if (cancelAllRequested) break;
-      currentRecord = record;
-      const prepared = await prepareRecord(record);
-      currentRecord = null;
-      if (!prepared && (record.cancelReason === 'file' || cancelAllRequested)) continue;
-    }
+    // No pre-upload hashing: files start transferring immediately and are verified in parallel.
     if (cancelAllRequested) return;
-
     if (!await waitForConnection()) return;
     const conflictResponse = await postJson('/api/conflicts', {
       paths: activeBatch.filter(record => record.state === 'queued').map(record => record.targetPath)
@@ -1365,6 +1369,7 @@ async function startUpload() {
       await uploadRecord(record);
       if (record.state === 'cancelled' || record.state === 'done') continue;
     }
+    showUploadCompletionNotice();
   } catch (error) {
     if (isOnline) {
       const message = error.message || 'Failed to prepare the upload.';
@@ -1381,12 +1386,14 @@ async function startUpload() {
     }
   } finally {
     currentRecord = null;
+    releaseScreenWakeLock();
+    window.removeEventListener('beforeunload', preventAccidentalUnload);
     isUploading = false;
     cancelAllRequested = false;
     elements.cancelUpload.disabled = false;
     const folderGroups = new Set(activeBatch.map(record => record.folderGroup).filter(Boolean));
     for (const record of activeBatch) {
-      if (record.state === 'preparing' || record.state === 'uploading' || record.state === 'paused') {
+      if (['preparing', 'uploading', 'verifying', 'paused'].includes(record.state)) {
         record.state = 'queued';
         record.transferred = 0;
         record.progress = 0;
@@ -1406,7 +1413,6 @@ async function startUpload() {
     }
     activeBatch = [];
     pausedRecord = null;
-    reconnectCheck = Promise.resolve();
     renderQueue();
     renderActivity();
     updateGlobalProgress();
@@ -1479,6 +1485,18 @@ function initUploadUi() {
   });
   elements.startUpload.addEventListener('click', startUpload);
   elements.cancelUpload.addEventListener('click', cancelAllUploads);
+  elements.clearActivity.addEventListener('click', () => {
+    if (isUploading || !activityRecords.length) return;
+    activityRecords = [];
+    renderActivity();
+  });
+  // Auto-resume detection and Wake Lock re-acquisition when the tab becomes visible again.
+  window.addEventListener('online', () => void probeConnection());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (!isOnline) void probeConnection();
+    if (isUploading) void requestScreenWakeLock();
+  });
   renderQueue();
   renderActivity();
   setUploadPath('');

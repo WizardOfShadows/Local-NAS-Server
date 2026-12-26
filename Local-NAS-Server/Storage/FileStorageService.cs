@@ -13,7 +13,7 @@ public interface IFileStorage
     StorageListing GetListing(string? relativePath);
     IReadOnlyList<string> FindConflicts(IEnumerable<string> relativePaths);
     Task<IReadOnlyList<VerificationResult>> VerifyFilesAsync(IEnumerable<FileVerification> files, CancellationToken cancellationToken);
-    Task<UploadResult> SaveUploadAsync(string targetPath, Stream input, long expectedSize, string expectedSha256, CancellationToken cancellationToken);
+    Task<UploadResult> SaveUploadAsync(string targetPath, Stream input, long expectedSize, string? expectedSha256, bool overwrite, CancellationToken cancellationToken);
     void CreateFolder(string? parentPath, string name);
     string Rename(string relativePath, string newName);
     void Delete(string relativePath);
@@ -193,7 +193,8 @@ public sealed class FileStorageService : IFileStorage
         string targetPath,
         Stream input,
         long expectedSize,
-        string expectedSha256,
+        string? expectedSha256,
+        bool overwrite,
         CancellationToken cancellationToken)
     {
         if (expectedSize < 0)
@@ -201,7 +202,8 @@ public sealed class FileStorageService : IFileStorage
             throw new StorageException(StatusCodes.Status400BadRequest, "Invalid file size.");
         }
 
-        if (!IsValidSha256(expectedSha256))
+        // The client checksum is optional; it is only validated when the caller actually sends one.
+        if (!string.IsNullOrEmpty(expectedSha256) && !IsValidSha256(expectedSha256))
         {
             throw new StorageException(StatusCodes.Status400BadRequest, "Invalid file checksum.");
         }
@@ -223,6 +225,11 @@ public sealed class FileStorageService : IFileStorage
             throw new StorageException(StatusCodes.Status409Conflict, "A folder already exists at this path.");
         }
 
+        if (!overwrite && File.Exists(destination))
+        {
+            throw new StorageException(StatusCodes.Status409Conflict, "A file with this name already exists.");
+        }
+
         var temporaryPath = Path.Combine(destinationDirectory, $".upload-{Guid.NewGuid():N}.tmp");
         var buffer = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
         long received = 0;
@@ -230,6 +237,8 @@ public sealed class FileStorageService : IFileStorage
 
         try
         {
+            // SHA-256 of the actually received bytes is computed on the fly during streaming,
+            // without re-reading the file from disk afterwards.
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using (var output = new FileStream(
                              temporaryPath,
@@ -266,10 +275,15 @@ public sealed class FileStorageService : IFileStorage
             }
 
             var actualHash = hash.GetHashAndReset();
-            var expectedHash = Convert.FromHexString(expectedSha256);
-            if (!CryptographicOperations.FixedTimeEquals(expectedHash, actualHash))
+
+            // Backward compatibility: when the client sent its expected checksum, compare it here too.
+            if (!string.IsNullOrEmpty(expectedSha256))
             {
-                throw new StorageException(StatusCodes.Status422UnprocessableEntity, "File checksum does not match.");
+                var expectedHash = Convert.FromHexString(expectedSha256);
+                if (!CryptographicOperations.FixedTimeEquals(expectedHash, actualHash))
+                {
+                    throw new StorageException(StatusCodes.Status422UnprocessableEntity, "File checksum does not match.");
+                }
             }
 
             actualSha256 = Convert.ToHexString(actualHash).ToLowerInvariant();
