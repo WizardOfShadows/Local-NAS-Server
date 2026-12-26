@@ -61,6 +61,41 @@ const MAX_VERIFY_RETRIES = 3;
 // Screen Wake Lock handle kept while an upload session is running.
 let screenWakeLock = null;
 
+// Files at or above this size are uploaded in parallel chunks; smaller files use one PUT request.
+const CHUNK_UPLOAD_THRESHOLD = 16 * 1024 * 1024;
+const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
+// Four parallel chunk requests per file stay below the browser's per-host connection limit.
+const UPLOAD_CHUNK_CONCURRENCY = 4;
+
+// Backpressure limits for the background verification queue (files uploaded but not yet hashed).
+const MAX_PENDING_VERIFY_FILES = 16;
+const MAX_PENDING_VERIFY_BYTES = 256 * 1024 * 1024;
+
+const TERMINAL_STATES = new Set(['done', 'skipped', 'error', 'cancelled']);
+
+// Background verification pipeline state.
+const verifyQueue = [];
+const priorityQueue = [];
+let verifyActive = null;
+let verifyBusy = false;
+let verifyPendingCount = 0;
+let verifyPendingBytes = 0;
+const verifySlotWaiters = new Set();
+const sessionWorkWaiters = new Set();
+
+// Single lazily created hash worker shared by all verification jobs.
+let hashWorker = null;
+let activeHashJob = null;
+let hashJobCounter = 0;
+
+// Throttled progress rendering state.
+const pendingProgressRecords = new Set();
+let progressFrameId = 0;
+
+function isTerminalState(state) {
+  return TERMINAL_STATES.has(state);
+}
+
 function createId() {
   localIdCounter++;
   return `${Date.now().toString(36)}-${localIdCounter.toString(36)}`;
@@ -371,7 +406,7 @@ function pathKey(path) {
   return path.replaceAll('\\', '/').toLowerCase();
 }
 
-async function addQueueEntry(entry) {
+async function addQueueEntry(entry, render = true) {
   const key = pathKey(entry.relativePath);
   const duplicate = queueByPath.get(key);
   if (duplicate) {
@@ -391,7 +426,7 @@ async function addQueueEntry(entry) {
   }
   queueEntries.push(entry);
   queueByPath.set(key, entry);
-  renderQueue();
+  if (render) renderQueue();
 }
 
 async function addFiles(fileList) {
@@ -399,9 +434,10 @@ async function addFiles(fileList) {
   for (const file of fileList) {
     const relativePath = file.name;
     if (relativePath.split(/[\\/]/).some(segment => segment.startsWith('.'))) continue;
-    await addQueueEntry(createQueueEntry(file, relativePath));
+    await addQueueEntry(createQueueEntry(file, relativePath), false);
     added++;
   }
+  if (added) renderQueue();
   if (added === 0 && fileList.length) toast('Hidden files are not added to storage.', 'error');
   else if (added) toast(`Added: ${fileCountText(added)}.`, 'success', 2500);
 }
@@ -440,26 +476,94 @@ async function addFolderFiles(fileList) {
       removeQueueEntries(existing);
     }
 
+    // Large folders are collapsed by default so hundreds of rows and previews are not created upfront.
+    if (files.length > 20) groupCollapsed.add(folderName);
+    else groupCollapsed.delete(folderName);
+
     const queuedPaths = new Set(queueEntries.map(entry => pathKey(entry.relativePath)));
     for (const item of files) {
       if (queuedPaths.has(pathKey(item.relativePath))) continue;
-      await addQueueEntry(createQueueEntry(item.file, item.relativePath, folderName));
+      await addQueueEntry(createQueueEntry(item.file, item.relativePath, folderName), false);
       queuedPaths.add(pathKey(item.relativePath));
     }
   }
 
+  if (groups.size) renderQueue();
   if (skipped) toast(`Skipped hidden or unsupported items: ${skipped}.`, 'info');
   if (groups.size) toast(`Folders added: ${groups.size}.`, 'success', 2500);
   else if (!skipped) toast('The selected folder has no files to add.', 'info');
 }
 
-function removeQueueEntry(id) {
-  const index = queueEntries.findIndex(entry => entry.id === id);
-  if (index < 0) return;
-  const [entry] = queueEntries.splice(index, 1);
+function queueTotalBytes() {
+  let total = 0;
+  for (let index = 0; index < queueEntries.length; index++) total += queueEntries[index].file.size;
+  return total;
+}
+
+function updateQueueSummary() {
+  elements.queueCount.textContent = fileCountText(queueEntries.length);
+  elements.queueSize.textContent = formatBytes(queueTotalBytes());
+  elements.clearQueue.disabled = queueEntries.length === 0 || isUploading;
+  elements.startUpload.disabled = queueEntries.length === 0 || isUploading;
+  elements.pickFiles.disabled = isUploading;
+  elements.pickFolder.disabled = isUploading;
+  elements.pickFiles.querySelector('span:last-child').textContent = queueEntries.length ? 'Add more files' : 'Select files';
+  elements.pickFolder.querySelector('span:last-child').textContent = queueEntries.length ? 'Add another folder' : 'Add folder';
+}
+
+// Removes the queue DOM row (or updates its collapsed group header) without rebuilding the whole queue.
+function removeQueueEntryDom(entry) {
+  const container = elements.selectedQueue;
+  if (entry.folderName) {
+    const groups = container.querySelectorAll('.queue-group');
+    let groupElement = null;
+    for (const element of groups) {
+      if (element.dataset.folderName === entry.folderName) {
+        groupElement = element;
+        break;
+      }
+    }
+    if (!groupElement) return;
+    const row = groupElement.querySelector(`.queue-file-row[data-entry-id="${entry.id}"]`);
+    row?.remove();
+    let count = 0;
+    let total = 0;
+    for (const item of queueEntries) {
+      if (item.folderName === entry.folderName) {
+        count++;
+        total += item.file.size;
+      }
+    }
+    if (!count) {
+      groupElement.remove();
+      return;
+    }
+    const meta = groupElement.querySelector('.group-meta');
+    if (meta) meta.textContent = `${fileCountText(count)} · ${formatBytes(total)}`;
+    return;
+  }
+
+  const row = container.querySelector(`.queue-file-row[data-entry-id="${entry.id}"]`);
+  row?.remove();
+}
+
+function detachQueueEntry(entry) {
+  const index = queueEntries.findIndex(item => item.id === entry.id);
+  if (index >= 0) queueEntries.splice(index, 1);
   queueByPath.delete(pathKey(entry.relativePath));
   releasePreview(entry);
-  renderQueue();
+}
+
+function removeQueueEntry(id) {
+  const entry = queueEntries.find(item => item.id === id);
+  if (!entry) return;
+  detachQueueEntry(entry);
+  if (!queueEntries.length) {
+    renderQueue();
+    return;
+  }
+  removeQueueEntryDom(entry);
+  updateQueueSummary();
 }
 
 function removeQueueGroup(folderName) {
@@ -473,6 +577,7 @@ function ensurePreview(entry) {
 function createQueueFileRow(entry) {
   const row = document.createElement('div');
   row.className = 'queue-file-row';
+  row.dataset.entryId = entry.id;
   const info = document.createElement('div');
   info.className = 'queue-file-info';
   info.append(makeFileIcon(entry.file.name, ensurePreview(entry)));
@@ -499,18 +604,15 @@ function createQueueFileRow(entry) {
   return row;
 }
 
+function renderQueueFiles(filesContainer, entries) {
+  for (const entry of entries) filesContainer.append(createQueueFileRow(entry));
+  filesContainer.dataset.rendered = '1';
+}
+
 function renderQueue() {
   const container = elements.selectedQueue;
   container.replaceChildren();
-  const totalBytes = queueEntries.reduce((sum, entry) => sum + entry.file.size, 0);
-  elements.queueCount.textContent = fileCountText(queueEntries.length);
-  elements.queueSize.textContent = formatBytes(totalBytes);
-  elements.clearQueue.disabled = queueEntries.length === 0 || isUploading;
-  elements.startUpload.disabled = queueEntries.length === 0 || isUploading;
-  elements.pickFiles.disabled = isUploading;
-  elements.pickFolder.disabled = isUploading;
-  elements.pickFiles.querySelector('span:last-child').textContent = queueEntries.length ? 'Add more files' : 'Select files';
-  elements.pickFolder.querySelector('span:last-child').textContent = queueEntries.length ? 'Add another folder' : 'Add folder';
+  updateQueueSummary();
 
   if (!queueEntries.length) {
     const empty = document.createElement('div');
@@ -520,18 +622,20 @@ function renderQueue() {
     return;
   }
 
-  for (const entry of queueEntries.filter(item => !item.folderName)) {
-    container.append(createQueueFileRow(entry));
+  for (const entry of queueEntries) {
+    if (!entry.folderName) container.append(createQueueFileRow(entry));
   }
 
   const groups = new Map();
-  for (const entry of queueEntries.filter(item => item.folderName)) {
+  for (const entry of queueEntries) {
+    if (!entry.folderName) continue;
     if (!groups.has(entry.folderName)) groups.set(entry.folderName, []);
     groups.get(entry.folderName).push(entry);
   }
   for (const [folderName, entries] of groups) {
     const group = document.createElement('section');
     group.className = 'queue-group';
+    group.dataset.folderName = folderName;
     const header = document.createElement('div');
     header.className = 'queue-group-header';
     const toggle = document.createElement('button');
@@ -543,16 +647,31 @@ function renderQueue() {
     const filesContainer = document.createElement('div');
     filesContainer.className = 'queue-files';
     filesContainer.hidden = collapsed;
+    // Collapsed folders render lazily: no DOM rows and no preview object URLs are created until expanded.
     toggle.addEventListener('click', () => {
-      if (groupCollapsed.has(folderName)) groupCollapsed.delete(folderName);
-      else groupCollapsed.add(folderName);
-      renderQueue();
+      const willExpand = groupCollapsed.has(folderName);
+      if (willExpand) {
+        groupCollapsed.delete(folderName);
+        toggle.textContent = '▼';
+        toggle.setAttribute('aria-label', 'Collapse folder');
+        filesContainer.hidden = false;
+        if (!filesContainer.dataset.rendered) {
+          // Resolve entries at expand time: finished uploads may have left the queue while collapsed.
+          renderQueueFiles(filesContainer, queueEntries.filter(entry => entry.folderName === folderName));
+        }
+      } else {
+        groupCollapsed.add(folderName);
+        toggle.textContent = '▶';
+        toggle.setAttribute('aria-label', 'Expand folder');
+        filesContainer.hidden = true;
+      }
     });
     header.append(toggle, makeFolderIcon());
     const label = document.createElement('strong');
     label.textContent = folderName;
     label.title = folderName;
-    const groupSize = entries.reduce((sum, entry) => sum + entry.file.size, 0);
+    let groupSize = 0;
+    for (const entry of entries) groupSize += entry.file.size;
     const meta = document.createElement('span');
     meta.className = 'group-meta';
     meta.textContent = `${fileCountText(entries.length)} · ${formatBytes(groupSize)}`;
@@ -564,7 +683,7 @@ function renderQueue() {
     removeGroup.setAttribute('aria-label', `Remove folder ${folderName} from the queue`);
     removeGroup.addEventListener('click', () => cancelOrRemoveGroup(folderName));
     header.append(label, meta, removeGroup);
-    for (const entry of entries) filesContainer.append(createQueueFileRow(entry));
+    if (!collapsed) renderQueueFiles(filesContainer, entries);
     group.append(header, filesContainer);
     container.append(group);
   }
@@ -582,16 +701,24 @@ function createActivityRecord(entry, batchId) {
     targetPath: joinPaths(currentUploadPath, entry.relativePath),
     size: entry.file.size,
     clientSha256: null,
+    serverSha256: null,
+    verifyRetries: 0,
     state: 'queued',
     progress: 0,
     transferred: 0,
     attempts: 0,
     xhr: null,
-    hashWorker: null,
+    chunkSession: null,
+    chunkActive: new Map(),
+    chunkXhrs: new Set(),
+    activeFetchController: null,
+    verifySlotHeld: false,
     cancelController: new AbortController(),
     overwrite: false,
     cancelReason: null,
+    errorMessage: null,
     activityElement: null,
+    activityRefs: null,
     folderGroup: null
   };
 }
@@ -603,10 +730,11 @@ function createFolderProgressGroups(records, batchId) {
     if (!name) continue;
     let group = groups.get(name);
     if (!group) {
-      group = { batchId, name, records: [], finalStats: null, summaryElement: null };
+      group = { batchId, name, records: [], totalBytes: 0, finalStats: null, summaryElement: null, summaryRefs: null };
       groups.set(name, group);
     }
     group.records.push(record);
+    group.totalBytes += record.size;
     record.folderGroup = group;
   }
   return groups;
@@ -614,19 +742,23 @@ function createFolderProgressGroups(records, batchId) {
 
 function calculateFolderProgress(group) {
   if (group.finalStats) return group.finalStats;
-  const records = group.records || [];
-  const totalBytes = records.reduce((sum, record) => sum + record.size, 0);
+  const records = group.records;
+  const totalBytes = group.totalBytes;
   let transferred = 0;
   let completed = 0;
   let allCompleted = records.length > 0;
-  for (const record of records) {
-    if (record.state === 'done' || record.state === 'skipped') {
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index];
+    const state = record.state;
+    if (state === 'done' || state === 'skipped') {
       transferred += record.size;
       completed++;
-    } else if (record.state === 'uploading' || record.state === 'verifying') {
+    } else if (state === 'uploading' || state === 'verifying' || state === 'paused') {
       transferred += record.transferred;
+      allCompleted = false;
+    } else {
+      allCompleted = false;
     }
-    if (record.state !== 'done' && record.state !== 'skipped') allCompleted = false;
   }
   const percent = totalBytes > 0
     ? Math.min(100, Math.round((transferred / totalBytes) * 100))
@@ -634,13 +766,49 @@ function calculateFolderProgress(group) {
   return { totalBytes, transferred, completed, count: records.length, percent };
 }
 
+function updateFolderCancelButton(group) {
+  const row = group.summaryElement;
+  if (!row) return;
+  const heading = row.querySelector('.activity-folder-heading');
+  if (!heading) return;
+  let cancel = heading.querySelector('.activity-cancel');
+  let hasActive = false;
+  if (!group.finalStats && group.records) {
+    for (const record of group.records) {
+      if (!isTerminalState(record.state)) {
+        hasActive = true;
+        break;
+      }
+    }
+  }
+  if (hasActive && !cancel) {
+    cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'activity-cancel';
+    cancel.textContent = 'Cancel folder';
+    cancel.addEventListener('click', () => void cancelOrRemoveGroup(group.name));
+    heading.append(cancel);
+  } else if (!hasActive && cancel) {
+    cancel.remove();
+  }
+}
+
 function updateFolderProgressElement(group) {
   const row = group.summaryElement;
   if (!row) return;
   const stats = calculateFolderProgress(group);
-  row.querySelector('.activity-folder-meta').textContent = `${stats.completed}/${stats.count} files · ${formatBytes(stats.transferred)} / ${formatBytes(stats.totalBytes)}`;
-  row.querySelector('.activity-folder-percent').textContent = `${stats.percent}%`;
-  row.querySelector('.activity-folder-progress span').style.width = `${stats.percent}%`;
+  const refs = group.summaryRefs || (group.summaryRefs = {
+    meta: row.querySelector('.activity-folder-meta'),
+    percent: row.querySelector('.activity-folder-percent'),
+    fill: row.querySelector('.activity-folder-progress span')
+  });
+  const metaText = `${stats.completed}/${stats.count} files · ${formatBytes(stats.transferred)} / ${formatBytes(stats.totalBytes)}`;
+  if (refs.meta.textContent !== metaText) refs.meta.textContent = metaText;
+  const percentText = `${stats.percent}%`;
+  if (refs.percent.textContent !== percentText) refs.percent.textContent = percentText;
+  const width = `${stats.percent}%`;
+  if (refs.fill.style.width !== width) refs.fill.style.width = width;
+  updateFolderCancelButton(group);
 }
 
 function createFolderActivitySummary(group) {
@@ -678,6 +846,7 @@ function createFolderActivitySummary(group) {
   progress.append(document.createElement('span'));
   row.append(heading, progress);
   group.summaryElement = row;
+  group.summaryRefs = null;
   updateFolderProgressElement(group);
   return row;
 }
@@ -699,21 +868,50 @@ function recordPercent(record) {
   return Math.max(0, Math.min(100, Math.round(record.progress * 100)));
 }
 
+function attachCancelButton(record, side, refs) {
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'activity-cancel';
+  cancel.textContent = 'Cancel';
+  cancel.addEventListener('click', () => cancelRecord(record));
+  side.append(cancel);
+  refs.cancel = cancel;
+}
+
+// Updates the existing activity row in place: used for every state/progress transition so the
+// DOM list is never rebuilt while a session runs.
 function updateActivityElement(record) {
   const row = record.activityElement;
-  if (!row) return;
-  const label = row.querySelector('.activity-state');
-  label.textContent = record.state === 'error' && record.errorMessage
+  const refs = record.activityRefs;
+  if (!row || !refs) return;
+  refs.label.textContent = record.state === 'error' && record.errorMessage
     ? `${activityLabels[record.state]}: ${record.errorMessage}`
     : activityLabels[record.state] || record.state;
-  label.className = `activity-state${record.state === 'done' || record.state === 'skipped' ? ' done' : record.state === 'error' ? ' error' : ''}`;
+  refs.label.className = `activity-state${record.state === 'done' || record.state === 'skipped' ? ' done' : record.state === 'error' ? ' error' : ''}`;
   const percent = recordPercent(record);
-  row.querySelector('.activity-progress span').style.width = `${percent}%`;
-  row.querySelector('.activity-percent').textContent = `${percent}%`;
-  const volume = row.querySelector('.activity-volume');
-  volume.textContent = record.state === 'done'
+  const width = `${percent}%`;
+  if (refs.fill.style.width !== width) refs.fill.style.width = width;
+  const percentText = `${percent}%`;
+  if (refs.percent.textContent !== percentText) refs.percent.textContent = percentText;
+  const volumeText = record.state === 'done' || record.state === 'skipped'
     ? formatBytes(record.size)
     : `${formatBytes(record.transferred)} / ${formatBytes(record.size)}`;
+  if (refs.volume.textContent !== volumeText) refs.volume.textContent = volumeText;
+  if (isTerminalState(record.state)) {
+    if (refs.cancel) {
+      refs.cancel.remove();
+      refs.cancel = null;
+    }
+    // Free the blob preview image once the record reaches a terminal state.
+    if (refs.icon && refs.icon.tagName === 'IMG') {
+      const replacement = makeFileIcon(record.fileName);
+      refs.icon.replaceWith(replacement);
+      refs.icon = replacement;
+    }
+  } else if (!refs.cancel) {
+    const side = row.querySelector('.activity-side');
+    if (side) attachCancelButton(record, side, refs);
+  }
   if (record.folderGroup) updateFolderProgressElement(record.folderGroup);
 }
 
@@ -723,8 +921,9 @@ function createActivityRecordRow(record) {
   row.dataset.activityId = record.id;
   const main = document.createElement('div');
   main.className = 'activity-main';
-  const showPreview = !['done', 'skipped', 'cancelled'].includes(record.state);
-  main.append(makeFileIcon(record.fileName, showPreview && record.file ? getPreviewUrl(record.entry) : null));
+  const showPreview = !isTerminalState(record.state) && Boolean(record.file);
+  const icon = makeFileIcon(record.fileName, showPreview ? getPreviewUrl(record.entry) : null);
+  main.append(icon);
   const copy = document.createElement('div');
   copy.className = 'activity-copy';
   const titleLine = document.createElement('div');
@@ -733,12 +932,13 @@ function createActivityRecordRow(record) {
   name.className = 'activity-name';
   name.textContent = record.entry.relativePath;
   name.title = record.entry.relativePath;
-  const state = document.createElement('span');
-  state.className = 'activity-state';
-  titleLine.append(name, state);
+  const label = document.createElement('span');
+  label.className = 'activity-state';
+  titleLine.append(name, label);
   const progress = document.createElement('div');
   progress.className = 'activity-progress';
-  progress.append(document.createElement('span'));
+  const fill = document.createElement('span');
+  progress.append(fill);
   copy.append(titleLine, progress);
   main.append(copy);
 
@@ -749,16 +949,11 @@ function createActivityRecordRow(record) {
   const percent = document.createElement('span');
   percent.className = 'activity-percent';
   side.append(volume, percent);
-  if (['queued', 'preparing', 'uploading', 'verifying', 'paused'].includes(record.state)) {
-    const cancel = document.createElement('button');
-    cancel.type = 'button';
-    cancel.className = 'activity-cancel';
-    cancel.textContent = 'Cancel';
-    cancel.addEventListener('click', () => cancelRecord(record));
-    side.append(cancel);
-  }
+  const refs = { icon, label, fill, volume, percent, cancel: null };
+  if (!isTerminalState(record.state)) attachCancelButton(record, side, refs);
   row.append(main, side);
   record.activityElement = row;
+  record.activityRefs = refs;
   updateActivityElement(record);
   return row;
 }
@@ -766,10 +961,9 @@ function createActivityRecordRow(record) {
 function renderActivity() {
   const container = elements.activityList;
   container.replaceChildren();
-  const visible = activityRecords.slice(-60);
   elements.activityCount.textContent = activityRecords.length ? `${activityRecords.length} ${plural(activityRecords.length, 'transfer', 'transfers')}` : 'No transfers yet';
   updateClearActivityButton();
-  if (!visible.length) {
+  if (!activityRecords.length) {
     const empty = document.createElement('div');
     empty.className = 'activity-empty';
     empty.textContent = 'Active and completed uploads will appear here.';
@@ -779,7 +973,7 @@ function renderActivity() {
 
   const displayItems = [];
   const visibleGroups = new Map();
-  for (const record of visible) {
+  for (const record of activityRecords) {
     if (!record.folderGroup) {
       displayItems.push({ record });
       continue;
@@ -805,29 +999,53 @@ function renderActivity() {
   }
 }
 
+function recordSentBytes(record) {
+  if (record.state === 'done' || record.state === 'skipped') return record.size;
+  if (record.state === 'uploading' || record.state === 'verifying' || record.state === 'paused') return record.transferred;
+  return 0;
+}
+
 function updateGlobalProgress() {
-  const sentBytes = activeBatch.reduce((sum, record) => {
-    if (record.state === 'done') return sum + record.size;
-    if (record === currentRecord) return sum + record.transferred;
-    return sum;
-  }, 0);
+  let sentBytes = 0;
+  for (let index = 0; index < activeBatch.length; index++) {
+    sentBytes += recordSentBytes(activeBatch[index]);
+  }
   const percent = transferTotalBytes > 0
     ? Math.min(100, Math.round((sentBytes / transferTotalBytes) * 100))
     : (isUploading ? 0 : 100);
-  elements.overallPercent.textContent = `${percent}%`;
-  elements.transferVolume.textContent = `${formatBytes(sentBytes)} / ${formatBytes(transferTotalBytes)}`;
-  elements.overallFill.style.width = `${percent}%`;
-  elements.progressPanel.hidden = !isUploading && activeBatch.length === 0;
+  const percentText = `${percent}%`;
+  if (elements.overallPercent.textContent !== percentText) elements.overallPercent.textContent = percentText;
+  const volumeText = `${formatBytes(sentBytes)} / ${formatBytes(transferTotalBytes)}`;
+  if (elements.transferVolume.textContent !== volumeText) elements.transferVolume.textContent = volumeText;
+  const width = `${percent}%`;
+  if (elements.overallFill.style.width !== width) elements.overallFill.style.width = width;
+  const hidden = !isUploading && activeBatch.length === 0;
+  if (elements.progressPanel.hidden !== hidden) elements.progressPanel.hidden = hidden;
 
   if (transferStartedAt && sentBytes > 0) {
     const elapsed = Math.max(0.5, (Date.now() - transferStartedAt) / 1000);
     const speed = sentBytes / elapsed;
-    elements.transferSpeed.textContent = `${formatBytes(speed)}/s`;
-    elements.transferEta.textContent = formatDuration((transferTotalBytes - sentBytes) / speed);
+    const speedText = `${formatBytes(speed)}/s`;
+    if (elements.transferSpeed.textContent !== speedText) elements.transferSpeed.textContent = speedText;
+    const etaText = formatDuration((transferTotalBytes - sentBytes) / speed);
+    if (elements.transferEta.textContent !== etaText) elements.transferEta.textContent = etaText;
   } else {
-    elements.transferSpeed.textContent = '—';
-    elements.transferEta.textContent = sentBytes >= transferTotalBytes ? '0 s' : '—';
+    if (elements.transferSpeed.textContent !== '—') elements.transferSpeed.textContent = '—';
+    const etaText = sentBytes >= transferTotalBytes ? '0 s' : '—';
+    if (elements.transferEta.textContent !== etaText) elements.transferEta.textContent = etaText;
   }
+}
+
+// Coalesces high-frequency progress events into one DOM update per animation frame.
+function scheduleProgressUpdate(record) {
+  pendingProgressRecords.add(record);
+  if (progressFrameId) return;
+  progressFrameId = requestAnimationFrame(() => {
+    progressFrameId = 0;
+    for (const pending of pendingProgressRecords) updateActivityElement(pending);
+    pendingProgressRecords.clear();
+    updateGlobalProgress();
+  });
 }
 
 function removeQueueEntries(entries) {
@@ -842,8 +1060,27 @@ function removeQueueEntries(entries) {
   renderQueue();
 }
 
+// Removes one finished/cancelled entry from the selection queue without rebuilding all rows.
 function removeRecordFromQueue(record) {
-  removeQueueEntries([record.entry]);
+  const entry = record.entry;
+  if (!entry) return;
+  let found = null;
+  for (let index = 0; index < queueEntries.length; index++) {
+    if (queueEntries[index].id === entry.id) {
+      found = queueEntries[index];
+      queueEntries.splice(index, 1);
+      break;
+    }
+  }
+  if (!found) return;
+  queueByPath.delete(pathKey(found.relativePath));
+  releasePreview(found);
+  if (!queueEntries.length) {
+    renderQueue();
+    return;
+  }
+  removeQueueEntryDom(found);
+  updateQueueSummary();
 }
 
 function releaseRecordFile(record) {
@@ -853,7 +1090,7 @@ function releaseRecordFile(record) {
 }
 
 async function cancelOrRemoveEntry(id) {
-  const record = activeBatch.find(item => item.entry.id === id && !['done', 'skipped', 'error', 'cancelled'].includes(item.state));
+  const record = activeBatch.find(item => item.entry.id === id && !isTerminalState(item.state));
   if (record) {
     cancelRecord(record);
     return;
@@ -862,7 +1099,7 @@ async function cancelOrRemoveEntry(id) {
 }
 
 async function cancelOrRemoveGroup(folderName) {
-  const records = activeBatch.filter(item => item.entry.folderName === folderName && !['done', 'skipped', 'error', 'cancelled'].includes(item.state));
+  const records = activeBatch.filter(item => item.entry.folderName === folderName && !isTerminalState(item.state));
   if (records.length) {
     const result = await showModal({
       title: 'Cancel folder upload?',
@@ -879,30 +1116,82 @@ async function cancelOrRemoveGroup(folderName) {
   removeQueueGroup(folderName);
 }
 
+function abortActiveUpload(record) {
+  if (!record) return;
+  if (record.xhr) {
+    try { record.xhr.abort(); } catch { /* Already finished. */ }
+  }
+  for (const xhr of record.chunkXhrs) {
+    try { xhr.abort(); } catch { /* Already finished. */ }
+  }
+  record.chunkXhrs.clear();
+  if (record.activeFetchController) {
+    try { record.activeFetchController.abort(); } catch { /* Already finished. */ }
+    record.activeFetchController = null;
+  }
+}
+
+// Aborts any in-flight chunk requests and asks the server to drop the temporary session file.
+function discardChunkSession(record) {
+  const session = record?.chunkSession;
+  if (!session || session.cancelled) return;
+  session.cancelled = true;
+  record.chunkSession = null;
+  record.chunkActive?.clear();
+  for (const xhr of record.chunkXhrs) {
+    try { xhr.abort(); } catch { /* Already finished. */ }
+  }
+  record.chunkXhrs.clear();
+  void fetch(`/api/upload/chunked/${encodeURIComponent(session.uploadId)}`, { method: 'DELETE', keepalive: true }).catch(() => {});
+}
+
 function cancelRecord(record) {
-  if (['done', 'skipped', 'error', 'cancelled'].includes(record.state)) return;
+  if (isTerminalState(record.state)) return;
   record.cancelReason = 'file';
   record.state = 'cancelled';
   record.cancelController?.abort();
-  record.xhr?.abort();
-  stopClientHashWorker(record);
+  abortActiveUpload(record);
+  if (verifyActive === record) cancelActiveHashJob();
+  removeFromVerifyQueue(record);
+  const priorityIndex = priorityQueue.indexOf(record);
+  if (priorityIndex >= 0) priorityQueue.splice(priorityIndex, 1);
+  discardChunkSession(record);
   removeRecordFromQueue(record);
   releaseRecordFile(record);
-  renderActivity();
+  if (currentRecord === record) currentRecord = null;
+  pendingProgressRecords.delete(record);
+  updateActivityElement(record);
   updateGlobalProgress();
+  notifySessionWork();
 }
 
 function cancelAllUploads() {
   if (!isUploading) return;
   cancelAllRequested = true;
+  elements.cancelUpload.disabled = true;
   sessionAbortController?.abort();
   for (const record of activeBatch) record.cancelController?.abort();
   if (currentRecord) {
     currentRecord.cancelReason = 'all';
-    currentRecord.xhr?.abort();
-    stopClientHashWorker(currentRecord);
+    abortActiveUpload(currentRecord);
   }
-  elements.cancelUpload.disabled = true;
+  // Drop queued verification jobs and stop the active hash job; the verifier loop releases the active slot.
+  const queuedVerify = verifyQueue.splice(0, verifyQueue.length);
+  for (const record of queuedVerify) {
+    if (record.cancelReason !== 'file') record.cancelReason = 'all';
+    releaseVerifySlot(record);
+  }
+  priorityQueue.length = 0;
+  if (verifyActive) cancelActiveHashJob();
+  for (const record of activeBatch) {
+    if (record.state === 'uploading' || record.state === 'paused') {
+      if (record.cancelReason !== 'file') record.cancelReason = 'all';
+      abortActiveUpload(record);
+    }
+    if (record.cancelReason !== 'file') discardChunkSession(record);
+  }
+  notifyVerifySlotWaiters();
+  notifySessionWork();
 }
 
 // Standard cancellable timer delay: setTimeout sleeps without consuming CPU and wakes
@@ -929,55 +1218,239 @@ function cancellableDelay(milliseconds, signal) {
   });
 }
 
-// Starts the client-side SHA-256 computation in a Web Worker so it runs in parallel with the
-// upload itself and never blocks the UI thread. Resolves with a lowercase hex digest.
-function startClientHashWorker(record) {
+// Lazily creates the single reusable hashing worker shared by all verification jobs.
+function getHashWorker() {
+  if (hashWorker) return hashWorker;
+  const worker = new Worker('/hash-worker.js');
+  worker.addEventListener('message', onHashWorkerMessage);
+  worker.addEventListener('error', onHashWorkerError);
+  hashWorker = worker;
+  return worker;
+}
+
+function onHashWorkerMessage(event) {
+  const data = event.data || {};
+  const job = activeHashJob;
+  if (!job) return;
+  if (data.jobId != null && data.jobId !== job.id) return;
+  if (data.type === 'done') {
+    activeHashJob = null;
+    job.resolve(String(data.sha256 || '').toLowerCase());
+  } else if (data.type === 'error') {
+    activeHashJob = null;
+    job.reject(new Error(data.message || 'Failed to compute the checksum.'));
+  } else if (data.type === 'cancelled') {
+    activeHashJob = null;
+    job.reject(new DOMException('Operation cancelled.', 'AbortError'));
+  }
+}
+
+function onHashWorkerError() {
+  const job = activeHashJob;
+  activeHashJob = null;
+  if (hashWorker) {
+    try { hashWorker.terminate(); } catch { /* The worker may already be gone. */ }
+    hashWorker = null; // Recreate lazily on the next job.
+  }
+  job?.reject(new Error('The hash worker stopped unexpectedly.'));
+}
+
+// Computes the SHA-256 digest of a file in the background worker. Resolves with lowercase hex.
+function computeFileHash(file) {
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const worker = new Worker('/hash-worker.js');
-    record.hashWorker = worker;
-
-    const settleWith = (callback, value) => {
-      if (settled) return;
-      settled = true;
-      record.hashCancel = null;
-      stopClientHashWorker(record);
-      callback(value);
-    };
-    // External cancellation rejects the pending promise instead of leaving it dangling forever.
-    record.hashCancel = () => settleWith(reject, new DOMException('Operation cancelled.', 'AbortError'));
-
-    worker.addEventListener('message', event => {
-      const data = event.data || {};
-      if (data.type === 'done') settleWith(resolve, String(data.sha256 || '').toLowerCase());
-      else if (data.type === 'error') settleWith(reject, new Error(data.message || 'Failed to compute the checksum.'));
-    });
-    worker.addEventListener('error', () => {
-      settleWith(reject, new Error('The hash worker stopped unexpectedly.'));
-    });
-
+    let worker;
     try {
-      worker.postMessage({ file: record.file });
+      worker = getHashWorker();
     } catch (error) {
-      settleWith(reject, error instanceof Error ? error : new Error(String(error)));
+      reject(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    const id = `job-${++hashJobCounter}`;
+    activeHashJob = { id, resolve, reject };
+    try {
+      worker.postMessage({ type: 'hash', jobId: id, file });
+    } catch (error) {
+      if (activeHashJob?.id === id) activeHashJob = null;
+      reject(error instanceof Error ? error : new Error(String(error)));
     }
   });
 }
 
-// Terminates the client hashing worker of a record and rejects its pending promise, if any.
-function stopClientHashWorker(record) {
-  if (!record) return;
-  const cancel = record.hashCancel;
-  record.hashCancel = null;
-  if (cancel) cancel(); // No-op when the promise has already settled.
-  if (record.hashWorker) {
-    try { record.hashWorker.terminate(); } catch { /* The worker may already be gone. */ }
-    record.hashWorker = null;
+// Forced cancellation of the current hash job: terminates and drops the worker so the next
+// verification starts with a fresh instance.
+function cancelActiveHashJob() {
+  const job = activeHashJob;
+  activeHashJob = null;
+  if (hashWorker) {
+    try { hashWorker.postMessage({ type: 'cancel', jobId: job?.id ?? null }); } catch { /* Ignore. */ }
+    try { hashWorker.terminate(); } catch { /* Ignore. */ }
+    hashWorker = null;
+  }
+  job?.reject(new DOMException('Operation cancelled.', 'AbortError'));
+}
+
+function canAcceptVerifySlot(size) {
+  if (verifyPendingCount === 0) return true;
+  if (verifyPendingCount >= MAX_PENDING_VERIFY_FILES) return false;
+  if (verifyPendingBytes + size > MAX_PENDING_VERIFY_BYTES) return false;
+  return true;
+}
+
+function notifyVerifySlotWaiters() {
+  for (const waiter of [...verifySlotWaiters]) waiter();
+}
+
+function notifySessionWork() {
+  for (const waiter of [...sessionWorkWaiters]) waiter();
+}
+
+// Resolves true once the verification queue has room for a file of the given size; resolves false
+// when the record or the session is cancelled while waiting.
+function waitForVerifySlot(size, signal) {
+  if (cancelAllRequested || signal?.aborted) return Promise.resolve(false);
+  if (canAcceptVerifySlot(size)) return Promise.resolve(true);
+  return new Promise(resolve => {
+    let settled = false;
+    let waiter = null;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      if (waiter) verifySlotWaiters.delete(waiter);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+    const onAbort = () => finish(false);
+    waiter = () => {
+      if (cancelAllRequested || signal?.aborted) {
+        finish(false);
+      } else if (canAcceptVerifySlot(size)) {
+        finish(true);
+      }
+    };
+    verifySlotWaiters.add(waiter);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// Waits for a verification completion, a queued priority retry, or session cancellation.
+function waitForSessionWork(signal) {
+  if (cancelAllRequested || signal?.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      sessionWorkWaiters.delete(finish);
+      signal?.removeEventListener('abort', finish);
+      resolve(!cancelAllRequested && !signal?.aborted);
+    };
+    sessionWorkWaiters.add(finish);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
+function releaseVerifySlot(record) {
+  if (!record?.verifySlotHeld) return;
+  record.verifySlotHeld = false;
+  verifyPendingCount = Math.max(0, verifyPendingCount - 1);
+  verifyPendingBytes = Math.max(0, verifyPendingBytes - record.size);
+  notifyVerifySlotWaiters();
+  notifySessionWork();
+}
+
+function removeFromVerifyQueue(record) {
+  const index = verifyQueue.indexOf(record);
+  if (index < 0) return false;
+  verifyQueue.splice(index, 1);
+  releaseVerifySlot(record);
+  return true;
+}
+
+function enqueueVerification(record) {
+  record.state = 'verifying';
+  record.verifySlotHeld = true;
+  verifyPendingCount++;
+  verifyPendingBytes += record.size;
+  verifyQueue.push(record);
+  pendingProgressRecords.delete(record);
+  updateActivityElement(record);
+  updateGlobalProgress();
+  notifySessionWork();
+  void runVerifyQueue();
+}
+
+// Background verifier: hashes uploaded files strictly one at a time in the shared worker while
+// the main upload loop keeps sending the next files.
+async function runVerifyQueue() {
+  if (verifyBusy) return;
+  verifyBusy = true;
+  try {
+    while (verifyQueue.length && !cancelAllRequested) {
+      const record = verifyQueue.shift();
+      if (!record) continue;
+      if (record.state !== 'verifying' || record.cancelReason === 'file') {
+        releaseVerifySlot(record);
+        continue;
+      }
+
+      verifyActive = record;
+      let clientSha256 = null;
+      try {
+        clientSha256 = await computeFileHash(record.file);
+      } catch {
+        // The worker failed or was cancelled; trust the server-accepted result without comparison.
+        clientSha256 = null;
+      }
+      verifyActive = null;
+
+      // A cancellation during verification must not resurrect the record as completed.
+      if (record.state === 'cancelled' || record.cancelReason === 'file' || cancelAllRequested || record.state !== 'verifying') {
+        releaseVerifySlot(record);
+        continue;
+      }
+
+      if (clientSha256) record.clientSha256 = clientSha256;
+      const serverSha256 = record.serverSha256;
+      const mismatch = Boolean(clientSha256 && serverSha256 && clientSha256 !== serverSha256);
+      if (mismatch) {
+        record.verifyRetries++;
+        if (record.verifyRetries <= MAX_VERIFY_RETRIES) {
+          // Silent retry: no toast. The main loop picks the record from the priority queue and re-sends it.
+          record.overwrite = true;
+          record.transferred = 0;
+          record.progress = 0;
+          record.serverSha256 = null;
+          record.state = 'queued';
+          record.cancelReason = null;
+          pendingProgressRecords.delete(record);
+          updateActivityElement(record);
+          updateGlobalProgress();
+          priorityQueue.push(record);
+          releaseVerifySlot(record);
+          continue;
+        }
+
+        record.state = 'error';
+        record.errorMessage = 'Integrity check failed.';
+        pendingProgressRecords.delete(record);
+        updateActivityElement(record);
+        toast(`${record.entry.relativePath}: integrity check still failed after ${MAX_VERIFY_RETRIES} retries.`, 'error', 6500);
+        releaseVerifySlot(record);
+        continue;
+      }
+
+      releaseVerifySlot(record);
+      finishRecord(record);
+    }
+  } finally {
+    verifyBusy = false;
+    if (verifyQueue.length && !cancelAllRequested) void runVerifyQueue();
   }
 }
 
 function setRecordState(record, state) {
   record.state = state;
+  pendingProgressRecords.delete(record);
   updateActivityElement(record);
   updateGlobalProgress();
 }
@@ -985,7 +1458,14 @@ function setRecordState(record, state) {
 function uploadWithProgress(record, overwrite) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let settled = false;
     record.xhr = xhr;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      if (record.xhr === xhr) record.xhr = null;
+      callback(value);
+    };
     // overwrite=true is requested only for explicit conflict decisions and automatic retries.
     const overwriteQuery = overwrite ? '&overwrite=true' : '';
     xhr.open('PUT', `/api/upload?path=${encodeURIComponent(record.targetPath)}${overwriteQuery}`);
@@ -993,35 +1473,223 @@ function uploadWithProgress(record, overwrite) {
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.responseType = 'json';
     xhr.upload.addEventListener('progress', event => {
-      if (event.lengthComputable) {
-        record.transferred = Math.min(event.loaded, record.size);
-        record.progress = record.size > 0 ? record.transferred / record.size : 0;
-        updateActivityElement(record);
-        updateGlobalProgress();
+      if (!event.lengthComputable || settled) return;
+      const transferred = Math.min(event.loaded, record.size);
+      if (transferred > record.transferred) {
+        record.transferred = transferred;
+        record.progress = record.size > 0 ? transferred / record.size : 0;
       }
+      scheduleProgressUpdate(record);
     });
     xhr.addEventListener('load', () => {
-      record.xhr = null;
       const payload = xhr.response || {};
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(payload);
+        finish(resolve, payload);
       } else {
         const error = new Error(payload.error || `Transfer failed (${xhr.status}).`);
         error.status = xhr.status;
-        reject(error);
+        finish(reject, error);
       }
     }, { once: true });
-    xhr.addEventListener('error', () => {
-      record.xhr = null;
-      reject(new Error('Connection lost during the transfer.'));
-    }, { once: true });
-    xhr.addEventListener('abort', () => {
-      record.xhr = null;
-      const error = new DOMException('Transfer cancelled.', 'AbortError');
-      reject(error);
-    }, { once: true });
-    xhr.send(record.file);
+    xhr.addEventListener('error', () => finish(reject, new Error('Connection lost during the transfer.')), { once: true });
+    xhr.addEventListener('abort', () => finish(reject, new DOMException('Transfer cancelled.', 'AbortError')), { once: true });
+    try {
+      xhr.send(record.file);
+    } catch (error) {
+      finish(reject, error instanceof Error ? error : new Error(String(error)));
+    }
   });
+}
+
+function createLinkedController(record) {
+  const controller = new AbortController();
+  const signal = record.cancelController?.signal;
+  const onAbort = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
+  controller.cleanup = () => signal?.removeEventListener('abort', onAbort);
+  return controller;
+}
+
+function chunkLengthFor(session, index) {
+  if (index < session.chunkCount - 1) return session.chunkSize;
+  return session.totalSize - index * session.chunkSize;
+}
+
+function updateChunkProgress(record) {
+  const session = record.chunkSession;
+  if (!session) return;
+  let transferred = session.uploadedBytes || 0;
+  for (const loaded of record.chunkActive.values()) transferred += loaded;
+  transferred = Math.min(record.size, transferred);
+  if (transferred > record.transferred) {
+    record.transferred = transferred;
+    record.progress = record.size > 0 ? transferred / record.size : 0;
+  }
+}
+
+// Uploads one chunk body with XHR so upload progress events are available per chunk.
+function sendChunkXhr(record, session, index) {
+  return new Promise((resolve, reject) => {
+    const length = chunkLengthFor(session, index);
+    const start = index * session.chunkSize;
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    record.chunkXhrs.add(xhr);
+    record.chunkActive.set(index, 0);
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      record.chunkXhrs.delete(xhr);
+      callback(value);
+    };
+    xhr.open('PUT', `/api/upload/chunked/${encodeURIComponent(session.uploadId)}/part?index=${index}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.responseType = 'json';
+    xhr.upload.addEventListener('progress', event => {
+      if (!event.lengthComputable || settled) return;
+      const loaded = Math.min(event.loaded, length);
+      const previous = record.chunkActive.get(index) || 0;
+      if (loaded > previous) record.chunkActive.set(index, loaded);
+      updateChunkProgress(record);
+      scheduleProgressUpdate(record);
+    });
+    xhr.addEventListener('load', () => {
+      const payload = xhr.response || {};
+      if (xhr.status >= 200 && xhr.status < 300) {
+        finish(resolve, payload);
+      } else {
+        const error = new Error(payload.error || `Chunk transfer failed (${xhr.status}).`);
+        error.status = xhr.status;
+        if (xhr.status === 404) error.sessionExpired = true;
+        finish(reject, error);
+      }
+    }, { once: true });
+    xhr.addEventListener('error', () => finish(reject, new Error('Connection lost during the transfer.')), { once: true });
+    xhr.addEventListener('abort', () => finish(reject, new DOMException('Transfer cancelled.', 'AbortError')), { once: true });
+    try {
+      xhr.send(record.file.slice(start, start + length));
+    } catch (error) {
+      finish(reject, error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
+
+async function runChunkWorkers(record, session, missing) {
+  let cursor = 0;
+  let failure = null;
+  let stopped = false;
+  const abortOtherChunks = () => {
+    for (const xhr of [...record.chunkXhrs]) {
+      try { xhr.abort(); } catch { /* Already finished. */ }
+    }
+  };
+  const worker = async () => {
+    while (!stopped && !failure) {
+      if (record.cancelReason === 'file' || record.cancelReason === 'all' || cancelAllRequested) return;
+      const position = cursor++;
+      if (position >= missing.length) return;
+      const index = missing[position];
+      try {
+        await sendChunkXhr(record, session, index);
+        record.chunkActive.delete(index);
+        if (!session.uploaded.has(index)) {
+          session.uploaded.add(index);
+          session.uploadedBytes += chunkLengthFor(session, index);
+        }
+        updateChunkProgress(record);
+        scheduleProgressUpdate(record);
+      } catch (error) {
+        record.chunkActive.delete(index);
+        if (!failure) {
+          failure = error;
+          stopped = true;
+          abortOtherChunks();
+        }
+        return;
+      }
+    }
+  };
+  const workerCount = Math.min(UPLOAD_CHUNK_CONCURRENCY, missing.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  if (failure) throw failure;
+  if (record.cancelReason === 'file' || record.cancelReason === 'all' || cancelAllRequested) {
+    throw new DOMException('Transfer cancelled.', 'AbortError');
+  }
+}
+
+// Hybrid chunked sender for large files: init -> parallel part PUTs -> complete. Keeps the
+// session across transient connection losses and transparently re-initializes it after a 404.
+async function uploadChunked(record, overwrite) {
+  for (let sessionAttempt = 0; sessionAttempt <= 1; sessionAttempt++) {
+    let session = record.chunkSession;
+    try {
+      if (!session) {
+        // The init request is intentionally not aborted on cancel: if the server already created a
+        // session, receiving its uploadId lets us DELETE it and avoid orphan temporary files.
+        const payload = await apiRequest('/api/upload/chunked/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: record.targetPath, size: record.size, chunkSize: UPLOAD_CHUNK_SIZE, overwrite })
+        });
+        if (!payload?.uploadId || payload.chunkCount === undefined || payload.chunkCount === null) {
+          throw new Error('The server did not return a valid chunk upload session.');
+        }
+        session = {
+          uploadId: String(payload.uploadId),
+          chunkSize: Number(payload.chunkSize) || UPLOAD_CHUNK_SIZE,
+          chunkCount: Number(payload.chunkCount),
+          totalSize: record.size,
+          uploaded: new Set(),
+          uploadedBytes: 0,
+          cancelled: false
+        };
+        record.chunkSession = session;
+        record.chunkActive.clear();
+        record.transferred = 0;
+        record.progress = 0;
+      }
+
+      const missing = [];
+      for (let index = 0; index < session.chunkCount; index++) {
+        if (!session.uploaded.has(index)) missing.push(index);
+      }
+      if (missing.length) await runChunkWorkers(record, session, missing);
+
+      const completeController = createLinkedController(record);
+      record.activeFetchController = completeController;
+      let result;
+      try {
+        result = await apiRequest(`/api/upload/chunked/${encodeURIComponent(session.uploadId)}/complete`, {
+          method: 'POST',
+          signal: completeController.signal
+        });
+      } finally {
+        completeController.cleanup();
+        if (record.activeFetchController === completeController) record.activeFetchController = null;
+      }
+      record.chunkSession = null;
+      record.chunkActive.clear();
+      return result;
+    } catch (error) {
+      const cancelled = record.cancelReason === 'file' || record.cancelReason === 'all' || cancelAllRequested;
+      if (cancelled) {
+        discardChunkSession(record);
+        throw error;
+      }
+      const sessionExpired = Boolean(error?.sessionExpired) || error?.status === 404;
+      if (sessionExpired && record.chunkSession && sessionAttempt === 0) {
+        // The server forgot the session: start over transparently with a fresh uploadId.
+        discardChunkSession(record);
+        record.transferred = 0;
+        record.progress = 0;
+        continue;
+      }
+      if (error?.status && error.status < 500) discardChunkSession(record);
+      throw error;
+    }
+  }
+  throw new Error('Failed to start the chunked upload.');
 }
 
 async function pingServer() {
@@ -1047,7 +1715,7 @@ function markOffline() {
     currentRecord.cancelReason = 'offline';
     currentRecord.state = 'paused';
     pausedRecord = currentRecord;
-    currentRecord.xhr?.abort();
+    abortActiveUpload(currentRecord);
     updateActivityElement(currentRecord);
   }
   updateGlobalProgress();
@@ -1184,131 +1852,99 @@ async function connectionMonitor() {
 }
 
 function finishRecord(record) {
-  if (record.state === 'done') return;
+  if (record.state === 'done' || record.state === 'cancelled') return;
   record.state = 'done';
   hasCompletedUploads = true;
   record.transferred = record.size;
   record.progress = 1;
   record.cancelReason = null;
   record.xhr = null;
-  stopClientHashWorker(record);
+  record.errorMessage = null;
   if (pausedRecord === record) pausedRecord = null;
   removeRecordFromQueue(record);
   releaseRecordFile(record);
-  renderActivity();
-  updateGlobalProgress();
-}
-
-function resetRecordForRetry(record) {
-  record.transferred = 0;
-  record.progress = 0;
-  record.cancelReason = null;
-  record.state = 'queued';
+  pendingProgressRecords.delete(record);
   updateActivityElement(record);
   updateGlobalProgress();
 }
 
-// Uploads a single record and verifies integrity by comparing the SHA-256 computed by the server during
-// streaming with the client hash calculated in parallel inside a Web Worker. A hash mismatch triggers silent
-// retries (up to MAX_VERIFY_RETRIES) that never notify the user until all attempts are exhausted.
+// Sends a single record: one PUT for small files, parallel chunk PUTs for large files. When the
+// server confirms the complete body, the record is handed to the background verifier and true is
+// returned immediately so the main loop can start the next file without waiting for hashing.
 async function uploadRecord(record) {
+  const chunked = record.size >= CHUNK_UPLOAD_THRESHOLD;
   let retryWithOverwrite = false;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    if (record.state === 'done') return true;
+    if (record.state === 'cancelled' || record.state === 'error') return false;
     if (record.cancelReason === 'file' || cancelAllRequested) return false;
     if (!await waitForConnection(record.cancelController?.signal)) return false;
-    if (record.state === 'done') return true;
+    if (record.state === 'cancelled' || record.state === 'error') return false;
+    if (cancelAllRequested) return false;
+
     currentRecord = record;
-    stopClientHashWorker(record); // Make sure no leftover worker from a previous attempt is running.
     record.cancelReason = null;
     record.attempts = attempt;
-    record.transferred = 0;
-    record.progress = 0;
+
+    // Chunked uploads keep their session and already-uploaded chunks across an offline pause.
+    const keepChunkProgress = chunked && record.chunkSession && !record.chunkSession.cancelled;
+    if (!keepChunkProgress) {
+      record.transferred = 0;
+      record.progress = 0;
+    } else {
+      updateChunkProgress(record);
+    }
     setRecordState(record, 'uploading');
     if (!transferStartedAt) transferStartedAt = Date.now();
 
-    // The client hash is computed in parallel with the upload itself.
-    const clientHashPromise = startClientHashWorker(record);
     try {
-      let verified = false;
-      for (let verifyAttempt = 0; !verified && verifyAttempt <= MAX_VERIFY_RETRIES; verifyAttempt++) {
-        if (verifyAttempt > 0) {
-          // Silent integrity retry: reset progress and re-send the file with overwrite. No toast is shown.
-          record.transferred = 0;
-          record.progress = 0;
-          setRecordState(record, 'uploading');
-        }
-
-        // Request overwrite only for explicit conflict decisions and automatic retries
-        // (integrity retries, network retries after a dropped connection).
-        const overwrite = record.overwrite || retryWithOverwrite || attempt > 1 || verifyAttempt > 0;
-        const payload = await uploadWithProgress(record, overwrite);
-        // The whole body has been delivered; show "Verifying…" while waiting for the worker digest.
-        record.transferred = record.size;
-        record.progress = 1;
-        setRecordState(record, 'verifying');
-        const serverSha256 = String(payload?.sha256 || '').toLowerCase();
-        let clientSha256 = null;
-        try {
-          clientSha256 = (await clientHashPromise) || null;
-        } catch {
-          // The hash worker failed; trust the server-accepted result without a comparison.
-          clientSha256 = null;
-        }
-        if (clientSha256) record.clientSha256 = clientSha256;
-
-        if (!serverSha256 || !clientSha256 || serverSha256 === clientSha256) {
-          verified = true;
-          break;
-        }
-      }
-
-      stopClientHashWorker(record);
-      // A cancellation during verification must not resurrect the record as completed.
-      if (record.state === 'cancelled' || record.cancelReason === 'file' || cancelAllRequested) {
-        currentRecord = null;
-        return false;
-      }
-      if (!verified) {
-        record.state = 'error';
-        record.errorMessage = 'Integrity check failed.';
-        updateActivityElement(record);
-        toast(`${record.entry.relativePath}: integrity check still failed after ${MAX_VERIFY_RETRIES} retries.`, 'error', 6500);
-        currentRecord = null;
-        return false;
-      }
-
-      finishRecord(record);
+      // Request overwrite only for explicit conflict decisions and automatic retries
+      // (integrity retries, network retries after a dropped connection).
+      const overwrite = record.overwrite || retryWithOverwrite || attempt > 1;
+      const payload = chunked
+        ? await uploadChunked(record, overwrite)
+        : await uploadWithProgress(record, overwrite);
       currentRecord = null;
+      record.serverSha256 = String(payload?.sha256 || '').toLowerCase() || null;
+      record.transferred = record.size;
+      record.progress = 1;
+      enqueueVerification(record);
       return true;
     } catch (error) {
-      stopClientHashWorker(record); // Avoid leaking the worker on error paths.
       currentRecord = null;
-      if (record.cancelReason === 'file') {
+      // Re-check at failure time: the chunk session may have been created during this attempt.
+      const keepChunkSession = chunked && record.chunkSession && !record.chunkSession.cancelled;
+      if (record.cancelReason === 'file' || record.state === 'cancelled') {
+        discardChunkSession(record);
         record.state = 'cancelled';
         removeRecordFromQueue(record);
         releaseRecordFile(record);
+        pendingProgressRecords.delete(record);
         updateActivityElement(record);
+        updateGlobalProgress();
         return false;
       }
       if (record.cancelReason === 'all' || cancelAllRequested) {
+        discardChunkSession(record);
         record.cancelReason = null;
         record.state = 'queued';
         record.transferred = 0;
         record.progress = 0;
+        pendingProgressRecords.delete(record);
         updateActivityElement(record);
         return false;
       }
       if (record.cancelReason === 'offline' || !isOnline) {
-        // Connection dropped in the background: keep the queue intact and wait for recovery.
+        // Connection dropped in the background: keep the queue (and chunk session) and wait.
         record.cancelReason = null;
         record.state = 'paused';
-        record.transferred = 0;
-        record.progress = 0;
+        if (!keepChunkSession) {
+          record.transferred = 0;
+          record.progress = 0;
+        }
+        pendingProgressRecords.delete(record);
         updateActivityElement(record);
         updateGlobalProgress();
         if (await waitForConnection(record.cancelController?.signal)) {
-          if (record.state === 'done') return true;
           retryWithOverwrite = true;
           attempt--;
           continue;
@@ -1321,14 +1957,16 @@ async function uploadRecord(record) {
       if (serverUnreachable) {
         record.cancelReason = null;
         record.state = 'paused';
-        record.transferred = 0;
-        record.progress = 0;
+        if (!keepChunkSession) {
+          record.transferred = 0;
+          record.progress = 0;
+        }
         pausedRecord = record;
+        pendingProgressRecords.delete(record);
         updateActivityElement(record);
         updateGlobalProgress();
         markOffline();
         if (await waitForConnection(record.cancelController?.signal)) {
-          if (record.state === 'done') return true;
           retryWithOverwrite = true;
           attempt--;
           continue;
@@ -1338,22 +1976,31 @@ async function uploadRecord(record) {
 
       if (error instanceof DOMException && error.name === 'AbortError') return false;
       if (error.status && error.status < 500 && error.status !== 422) {
+        discardChunkSession(record);
         record.state = 'error';
         record.errorMessage = error.message;
+        pendingProgressRecords.delete(record);
         updateActivityElement(record);
+        updateGlobalProgress();
         toast(`${record.entry.relativePath}: ${error.message}`, 'error');
         return false;
       }
       if (attempt === 3) {
+        discardChunkSession(record);
         record.state = 'error';
         record.errorMessage = error.message;
+        pendingProgressRecords.delete(record);
         updateActivityElement(record);
+        updateGlobalProgress();
         toast(`${record.entry.relativePath}: failed to transfer the file after 3 attempts. ${error.message}`, 'error', 6500);
         return false;
       }
       record.state = 'queued';
-      record.transferred = 0;
-      record.progress = 0;
+      if (!keepChunkSession) {
+        record.transferred = 0;
+        record.progress = 0;
+      }
+      pendingProgressRecords.delete(record);
       updateActivityElement(record);
       // Short backoff (1 s -> 2 s) with a cancellable timer that keeps CPU idle.
       if (!await cancellableDelay(1000 * (2 ** (attempt - 1)), record.cancelController?.signal)) return false;
@@ -1421,6 +2068,13 @@ async function startUpload() {
   hasCompletedUploads = false;
   sessionAbortController = new AbortController();
   transferStartedAt = 0;
+  verifyQueue.length = 0;
+  priorityQueue.length = 0;
+  verifyPendingCount = 0;
+  verifyPendingBytes = 0;
+  verifyActive = null;
+  verifyBusy = false;
+  pendingProgressRecords.clear();
   elements.cancelUpload.disabled = false;
   elements.progressPanel.hidden = false;
   void requestScreenWakeLock(); // Keep the mobile screen awake for the whole session.
@@ -1435,13 +2089,13 @@ async function startUpload() {
   updateGlobalProgress();
 
   try {
-    // No pre-upload hashing: files start transferring immediately and are verified in parallel.
+    // No pre-upload hashing: files start transferring immediately and are verified in the background.
     if (cancelAllRequested) return;
     if (!await waitForConnection(sessionAbortController.signal)) return;
     const conflictResponse = await postJson('/api/conflicts', {
       paths: activeBatch.filter(record => record.state === 'queued').map(record => record.targetPath)
     });
-    if (!conflictResponse) return;
+    if (!conflictResponse || cancelAllRequested) return;
     const conflictPaths = new Set((conflictResponse?.paths || []).map(pathKey));
     const conflicts = activeBatch.filter(record => conflictPaths.has(pathKey(record.targetPath)) && record.state === 'queued');
     let skipConflicts = false;
@@ -1463,7 +2117,6 @@ async function startUpload() {
           record.state = 'queued';
           updateActivityElement(record);
         }
-        renderActivity();
         return;
       }
       skipConflicts = result?.action === 'skip';
@@ -1476,20 +2129,49 @@ async function startUpload() {
       for (const record of conflicts) {
         record.state = 'skipped';
         record.progress = 1;
+        record.transferred = record.size;
         removeRecordFromQueue(record);
+        releaseRecordFile(record);
+        pendingProgressRecords.delete(record);
         updateActivityElement(record);
       }
+      updateGlobalProgress();
     }
 
-    const uploadRecords = activeBatch.filter(record => record.state === 'queued');
-    transferTotalBytes = uploadRecords.reduce((sum, record) => sum + record.size, 0);
+    // Main send loop: files are sent strictly one after another, while completed uploads are
+    // verified in the background. Silent integrity retries arrive through the priority queue.
+    const sendQueue = activeBatch.filter(record => record.state === 'queued');
+    let sendIndex = 0;
+    transferTotalBytes = sendQueue.reduce((sum, record) => sum + record.size, 0);
     updateGlobalProgress();
-    for (const record of uploadRecords) {
+
+    while (!cancelAllRequested) {
+      let record = null;
+      if (priorityQueue.length) {
+        record = priorityQueue.shift();
+      } else if (sendIndex < sendQueue.length) {
+        record = sendQueue[sendIndex++];
+      } else {
+        // Everything has been sent: wait for background verifications and possible silent retries.
+        if (verifyPendingCount === 0 && !verifyActive && !priorityQueue.length) break;
+        await waitForSessionWork(sessionAbortController.signal);
+        continue;
+      }
+      if (!record) continue;
+      if (record.cancelReason === 'file' || isTerminalState(record.state)) continue;
+
+      // Backpressure: pause the send loop when too many uploaded files wait for verification.
+      if (!await waitForVerifySlot(record.size, record.cancelController?.signal)) {
+        if (cancelAllRequested) break;
+        continue;
+      }
+      if (record.cancelReason === 'file' || isTerminalState(record.state)) continue;
       if (cancelAllRequested) break;
-      if (record.cancelReason === 'file') continue;
       await uploadRecord(record);
-      if (record.state === 'cancelled' || record.state === 'done') continue;
     }
+
+    // The session only finishes after the send loop, every background verification, and every
+    // silent retry have completed (or the queue was cancelled).
     showUploadCompletionNotice();
   } catch (error) {
     if (isOnline) {
@@ -1498,9 +2180,11 @@ async function startUpload() {
         if (record.state === 'queued' || record.state === 'preparing') {
           record.state = 'error';
           record.errorMessage = message;
+          pendingProgressRecords.delete(record);
           updateActivityElement(record);
         }
       }
+      updateGlobalProgress();
       toast(message, 'error', 6500);
     } else {
       markOffline();
@@ -1512,32 +2196,58 @@ async function startUpload() {
     isUploading = false;
     cancelAllRequested = false;
     elements.cancelUpload.disabled = false;
+
+    // Whatever is left in the verification pipeline is discarded (cancel path or failure).
+    const leftoverVerify = verifyQueue.splice(0, verifyQueue.length);
+    for (const record of leftoverVerify) {
+      record.verifySlotHeld = false;
+      discardChunkSession(record);
+    }
+    priorityQueue.length = 0;
+    verifyPendingCount = 0;
+    verifyPendingBytes = 0;
+    verifyActive = null;
+    if (activeHashJob) cancelActiveHashJob();
+    pendingProgressRecords.clear();
+    if (progressFrameId) {
+      cancelAnimationFrame(progressFrameId);
+      progressFrameId = 0;
+    }
+
     const folderGroups = new Set(activeBatch.map(record => record.folderGroup).filter(Boolean));
     for (const record of activeBatch) {
+      record.verifySlotHeld = false;
       if (['preparing', 'uploading', 'verifying', 'paused'].includes(record.state)) {
         record.state = 'queued';
         record.transferred = 0;
         record.progress = 0;
         record.cancelReason = null;
+        pendingProgressRecords.delete(record);
         updateActivityElement(record);
       }
       if (['done', 'skipped', 'cancelled'].includes(record.state)) {
         releaseRecordFile(record);
       } else {
         record.errorMessage = record.state === 'error' ? record.errorMessage : null;
+        record.cancelController?.abort();
       }
+      discardChunkSession(record);
     }
     for (const group of folderGroups) {
       group.finalStats = calculateFolderProgress(group);
       group.records = null;
+      updateFolderProgressElement(group);
       group.summaryElement = null;
+      group.summaryRefs = null;
     }
     activeBatch = [];
     pausedRecord = null;
     sessionAbortController = null;
-    renderQueue();
-    renderActivity();
+    verifyBusy = false;
+    // Queue rows and counters are already updated in place; only refresh the summary strip.
+    updateQueueSummary();
     updateGlobalProgress();
+    updateClearActivityButton();
     if (hasCompletedUploads) {
       hasCompletedUploads = false;
       window.dispatchEvent(new CustomEvent('nas:refresh-tree'));

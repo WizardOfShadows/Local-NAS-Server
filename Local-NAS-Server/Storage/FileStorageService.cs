@@ -1,7 +1,9 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Local_NAS_Server.Storage;
 
@@ -14,6 +16,10 @@ public interface IFileStorage
     IReadOnlyList<string> FindConflicts(IEnumerable<string> relativePaths);
     Task<IReadOnlyList<VerificationResult>> VerifyFilesAsync(IEnumerable<FileVerification> files, CancellationToken cancellationToken);
     Task<UploadResult> SaveUploadAsync(string targetPath, Stream input, long expectedSize, string? expectedSha256, bool overwrite, CancellationToken cancellationToken);
+    Task<ChunkedUploadInitResult> InitChunkedUploadAsync(string targetPath, long size, int chunkSize, bool overwrite, CancellationToken cancellationToken);
+    Task<ChunkPartResult> WriteChunkAsync(string uploadId, int index, Stream input, long? declaredLength, CancellationToken cancellationToken);
+    Task<UploadResult> CompleteChunkedUploadAsync(string uploadId, CancellationToken cancellationToken);
+    bool CancelChunkedUpload(string uploadId);
     void CreateFolder(string? parentPath, string name);
     string Rename(string relativePath, string newName);
     void Delete(string relativePath);
@@ -34,14 +40,27 @@ public sealed record VerificationResult(string Path, bool Matches);
 
 public sealed record UploadResult(long Size, string Sha256);
 
+public sealed record ChunkedUploadInitResult(string UploadId, int ChunkSize, int ChunkCount);
+
+public sealed record ChunkPartResult(int Index, long Received);
+
 public sealed class StorageException(int statusCode, string message) : Exception(message)
 {
     public int StatusCode { get; } = statusCode;
 }
 
+public sealed class ChunkedUploadIncompleteException(IReadOnlyList<int> missing)
+    : Exception($"Missing {missing.Count} chunk(s).")
+{
+    public IReadOnlyList<int> Missing { get; } = missing;
+}
+
 public sealed class FileStorageService : IFileStorage
 {
-    private const int CopyBufferSize = 128 * 1024;
+    private const int CopyBufferSize = 256 * 1024;
+    private const int MinChunkSize = 256 * 1024;
+    private const int MaxChunkSize = 32 * 1024 * 1024;
+    private static readonly TimeSpan ChunkSessionTimeout = TimeSpan.FromMinutes(30);
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
         ? StringComparison.OrdinalIgnoreCase
         : StringComparison.Ordinal;
@@ -53,6 +72,8 @@ public sealed class FileStorageService : IFileStorage
 
     private readonly string _root;
     private readonly string _rootPrefix;
+    private readonly ConcurrentDictionary<string, ChunkedUploadSession> _chunkedSessions = new(StringComparer.Ordinal);
+    private long _lastSessionCleanupTicks;
 
     public FileStorageService(string rootPath)
     {
@@ -300,6 +321,248 @@ public sealed class FileStorageService : IFileStorage
         {
             ArrayPool<byte>.Shared.Return(buffer);
             TryDeleteFile(temporaryPath);
+        }
+    }
+
+    public Task<ChunkedUploadInitResult> InitChunkedUploadAsync(
+        string targetPath,
+        long size,
+        int chunkSize,
+        bool overwrite,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (size < 0)
+        {
+            throw new StorageException(StatusCodes.Status400BadRequest, "Invalid file size.");
+        }
+
+        if (chunkSize < MinChunkSize || chunkSize > MaxChunkSize)
+        {
+            throw new StorageException(StatusCodes.Status400BadRequest, "Invalid chunk size.");
+        }
+
+        var normalized = NormalizeRelativePath(targetPath);
+        if (normalized.Length == 0)
+        {
+            throw new StorageException(StatusCodes.Status400BadRequest, "File path cannot be empty.");
+        }
+
+        RemoveExpiredSessions();
+        var destination = ResolvePath(normalized);
+        var relativeDirectory = Path.GetDirectoryName(normalized) ?? string.Empty;
+        EnsureDirectoryChain(relativeDirectory);
+        destination = ResolvePath(normalized);
+        if (Directory.Exists(destination))
+        {
+            throw new StorageException(StatusCodes.Status409Conflict, "A folder already exists at this path.");
+        }
+
+        if (!overwrite && File.Exists(destination))
+        {
+            throw new StorageException(StatusCodes.Status409Conflict, "A file with this name already exists.");
+        }
+
+        var destinationDirectory = Path.GetDirectoryName(destination) ?? _root;
+        var uploadId = Guid.NewGuid().ToString("N");
+        var temporaryPath = Path.Combine(destinationDirectory, $".chunked-{uploadId}.tmp");
+        FileStream? stream = null;
+        try
+        {
+            // One shared handle receives every parallel chunk through RandomAccess at its exact offset.
+            stream = new FileStream(
+                temporaryPath,
+                FileMode.CreateNew,
+                FileAccess.ReadWrite,
+                FileShare.ReadWrite | FileShare.Delete,
+                CopyBufferSize,
+                FileOptions.Asynchronous | FileOptions.RandomAccess);
+            if (size > 0)
+            {
+                stream.SetLength(size);
+            }
+        }
+        catch
+        {
+            stream?.Dispose();
+            TryDeleteFile(temporaryPath);
+            throw;
+        }
+
+        var chunkCount = size == 0 ? 0 : checked((int)((size + chunkSize - 1) / chunkSize));
+        var session = new ChunkedUploadSession(
+            uploadId,
+            normalized,
+            temporaryPath,
+            size,
+            chunkSize,
+            chunkCount,
+            overwrite,
+            stream);
+        _chunkedSessions[uploadId] = session;
+        return Task.FromResult(new ChunkedUploadInitResult(uploadId, chunkSize, chunkCount));
+    }
+
+    public async Task<ChunkPartResult> WriteChunkAsync(
+        string uploadId,
+        int index,
+        Stream input,
+        long? declaredLength,
+        CancellationToken cancellationToken)
+    {
+        RemoveExpiredSessionsIfDue();
+        if (!_chunkedSessions.TryGetValue(uploadId, out var session))
+        {
+            throw new StorageException(StatusCodes.Status404NotFound, "Upload session not found or expired.");
+        }
+
+        if (index < 0 || index >= session.ChunkCount)
+        {
+            throw new StorageException(StatusCodes.Status400BadRequest, "Chunk index is out of range.");
+        }
+
+        var expectedLength = session.GetChunkLength(index);
+        // Reject mismatched bodies from the Content-Length header before touching any file bytes.
+        if (declaredLength is long declared && declared != expectedLength)
+        {
+            throw new StorageException(StatusCodes.Status400BadRequest, "Chunk size does not match the expected size.");
+        }
+
+        var handle = session.TryAcquireWriteHandle();
+        if (handle is null)
+        {
+            throw new StorageException(StatusCodes.Status404NotFound, "Upload session is no longer active.");
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+        long written = 0;
+        try
+        {
+            var offset = (long)index * session.ChunkSize;
+            while (true)
+            {
+                var read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                if (written + read > expectedLength)
+                {
+                    throw new StorageException(StatusCodes.Status400BadRequest, "Chunk size exceeds the expected size.");
+                }
+
+                // Direct write at the exact file offset: parallel chunks never block each other.
+                await RandomAccess.WriteAsync(handle, buffer.AsMemory(0, read), offset + written, cancellationToken);
+                written += read;
+            }
+
+            if (written != expectedLength)
+            {
+                throw new StorageException(StatusCodes.Status400BadRequest, "Chunk size does not match the expected size.");
+            }
+
+            session.MarkChunkReceived(index);
+            return new ChunkPartResult(index, written);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            session.ReleaseWriteHandle();
+        }
+    }
+
+    public async Task<UploadResult> CompleteChunkedUploadAsync(string uploadId, CancellationToken cancellationToken)
+    {
+        RemoveExpiredSessionsIfDue();
+        if (!_chunkedSessions.TryGetValue(uploadId, out var session))
+        {
+            throw new StorageException(StatusCodes.Status404NotFound, "Upload session not found or expired.");
+        }
+
+        var missing = session.GetMissingChunks();
+        if (missing.Count > 0)
+        {
+            throw new ChunkedUploadIncompleteException(missing);
+        }
+
+        if (!session.TryBeginComplete())
+        {
+            throw new StorageException(StatusCodes.Status409Conflict, "Upload session is busy or no longer active.");
+        }
+
+        // Claim the session so a concurrent cancel request cannot delete the temporary file
+        // while the final checksum and move are in progress.
+        _chunkedSessions.TryRemove(uploadId, out _);
+        try
+        {
+            await session.FlushAsync(cancellationToken);
+            var actualHash = await session.ComputeSha256Async(cancellationToken);
+            var actualSha256 = Convert.ToHexString(actualHash).ToLowerInvariant();
+
+            // Re-check conflicts right before publishing: another upload may have claimed the name.
+            var destination = ResolvePath(session.RelativePath);
+            if (Directory.Exists(destination))
+            {
+                throw new StorageException(StatusCodes.Status409Conflict, "A folder already exists at this path.");
+            }
+
+            if (!session.Overwrite && File.Exists(destination))
+            {
+                throw new StorageException(StatusCodes.Status409Conflict, "A file with this name already exists.");
+            }
+
+            session.CloseHandle();
+            File.Move(session.TemporaryPath, destination, true);
+            session.MarkFinalized();
+            session.DisposeAndDelete();
+            return new UploadResult(session.ExpectedSize, actualSha256);
+        }
+        catch
+        {
+            session.DisposeAndDelete();
+            throw;
+        }
+    }
+
+    public bool CancelChunkedUpload(string uploadId)
+    {
+        if (!_chunkedSessions.TryRemove(uploadId, out var session))
+        {
+            return false;
+        }
+
+        session.DisposeAndDelete();
+        return true;
+    }
+
+    private void RemoveExpiredSessionsIfDue()
+    {
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref _lastSessionCleanupTicks);
+        if (now - last < 60_000)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _lastSessionCleanupTicks, now, last) != last)
+        {
+            return;
+        }
+
+        RemoveExpiredSessions();
+    }
+
+    private void RemoveExpiredSessions()
+    {
+        Interlocked.Exchange(ref _lastSessionCleanupTicks, Environment.TickCount64);
+        var cutoff = DateTime.UtcNow.Ticks - ChunkSessionTimeout.Ticks;
+        foreach (var pair in _chunkedSessions)
+        {
+            if (pair.Value.IsExpired(cutoff) && _chunkedSessions.TryRemove(pair.Key, out var removed))
+            {
+                removed.DisposeAndDelete();
+            }
         }
     }
 
@@ -700,7 +963,9 @@ public sealed class FileStorageService : IFileStorage
     private static bool IsHiddenName(string name) => name.Length > 0 && name[0] == '.';
 
     private static bool IsTemporaryName(string name) =>
-        (name.StartsWith(".upload-", StringComparison.OrdinalIgnoreCase) || IsZipTemporaryName(name))
+        (name.StartsWith(".upload-", StringComparison.OrdinalIgnoreCase)
+         || name.StartsWith(".chunked-", StringComparison.OrdinalIgnoreCase)
+         || IsZipTemporaryName(name))
         && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsZipTemporaryName(string name) =>
@@ -753,5 +1018,231 @@ public sealed class FileStorageService : IFileStorage
         }
 
         Directory.Delete(directory);
+    }
+
+    // Tracks one parallel chunked upload. The file handle stays open for the lifetime of the
+    // session so chunk requests write directly at their offsets with RandomAccess.WriteAsync.
+    private sealed class ChunkedUploadSession
+    {
+        private readonly object _sync = new();
+        private readonly HashSet<int> _received = new();
+        private readonly FileStream _stream;
+        private long _lastActivityTicks = DateTime.UtcNow.Ticks;
+        private int _activeWrites;
+        private bool _completing;
+        private bool _disposeRequested;
+        private bool _disposed;
+        private bool _finalized;
+
+        public ChunkedUploadSession(
+            string uploadId,
+            string relativePath,
+            string temporaryPath,
+            long expectedSize,
+            int chunkSize,
+            int chunkCount,
+            bool overwrite,
+            FileStream stream)
+        {
+            UploadId = uploadId;
+            RelativePath = relativePath;
+            TemporaryPath = temporaryPath;
+            ExpectedSize = expectedSize;
+            ChunkSize = chunkSize;
+            ChunkCount = chunkCount;
+            Overwrite = overwrite;
+            _stream = stream;
+        }
+
+        public string UploadId { get; }
+        public string RelativePath { get; }
+        public string TemporaryPath { get; }
+        public long ExpectedSize { get; }
+        public int ChunkSize { get; }
+        public int ChunkCount { get; }
+        public bool Overwrite { get; }
+
+        public long GetChunkLength(int index)
+        {
+            if (index < ChunkCount - 1)
+            {
+                return ChunkSize;
+            }
+
+            return ExpectedSize - (long)index * ChunkSize;
+        }
+
+        public bool IsExpired(long cutoffTicks) => Volatile.Read(ref _lastActivityTicks) < cutoffTicks;
+
+        public SafeFileHandle? TryAcquireWriteHandle()
+        {
+            lock (_sync)
+            {
+                if (_disposed || _disposeRequested || _completing)
+                {
+                    return null;
+                }
+
+                _activeWrites++;
+                Touch();
+                return _stream.SafeFileHandle;
+            }
+        }
+
+        public void ReleaseWriteHandle()
+        {
+            lock (_sync)
+            {
+                _activeWrites--;
+                if (_activeWrites == 0 && _disposeRequested)
+                {
+                    DisposeCore();
+                }
+            }
+        }
+
+        public void MarkChunkReceived(int index)
+        {
+            lock (_sync)
+            {
+                _received.Add(index);
+                Touch();
+            }
+        }
+
+        public IReadOnlyList<int> GetMissingChunks()
+        {
+            lock (_sync)
+            {
+                var missing = new List<int>();
+                for (var index = 0; index < ChunkCount; index++)
+                {
+                    if (!_received.Contains(index))
+                    {
+                        missing.Add(index);
+                    }
+                }
+
+                return missing;
+            }
+        }
+
+        public bool TryBeginComplete()
+        {
+            lock (_sync)
+            {
+                if (_disposed || _disposeRequested || _completing || _activeWrites > 0)
+                {
+                    return false;
+                }
+
+                _completing = true;
+                Touch();
+                return true;
+            }
+        }
+
+        public async Task FlushAsync(CancellationToken cancellationToken)
+        {
+            await _stream.FlushAsync(cancellationToken);
+        }
+
+        public async Task<byte[]> ComputeSha256Async(CancellationToken cancellationToken)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+            try
+            {
+                var handle = _stream.SafeFileHandle;
+                long offset = 0;
+                while (offset < ExpectedSize)
+                {
+                    var toRead = (int)Math.Min(buffer.Length, ExpectedSize - offset);
+                    var read = await RandomAccess.ReadAsync(
+                        handle,
+                        buffer.AsMemory(0, toRead),
+                        offset,
+                        cancellationToken);
+                    if (read == 0)
+                    {
+                        throw new StorageException(StatusCodes.Status422UnprocessableEntity, "The uploaded file is incomplete.");
+                    }
+
+                    hash.AppendData(buffer, 0, read);
+                    offset += read;
+                }
+
+                return hash.GetHashAndReset();
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        public void CloseHandle()
+        {
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                try
+                {
+                    _stream.Dispose();
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+
+        public void MarkFinalized()
+        {
+            lock (_sync)
+            {
+                _finalized = true;
+            }
+        }
+
+        public void DisposeAndDelete()
+        {
+            lock (_sync)
+            {
+                _disposeRequested = true;
+                if (_activeWrites == 0)
+                {
+                    DisposeCore();
+                }
+            }
+        }
+
+        private void DisposeCore()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                try
+                {
+                    _stream.Dispose();
+                }
+                catch (IOException)
+                {
+                }
+            }
+
+            if (!_finalized)
+            {
+                TryDeleteFile(TemporaryPath);
+            }
+        }
+
+        private void Touch()
+        {
+            Volatile.Write(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
+        }
     }
 }

@@ -56,8 +56,30 @@ app.Use(async (context, next) =>
         context.Response.StatusCode = exception.StatusCode;
         await context.Response.WriteAsJsonAsync(new { error = exception.Message }, context.RequestAborted);
     }
+    catch (BadHttpRequestException) when (context.RequestAborted.IsCancellationRequested)
+    {
+        // The client aborted the upload mid-body (offline, pause, or cancel); there is no one to answer.
+        context.Response.StatusCode = StatusCodes.Status499ClientClosedRequest;
+    }
     catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
     {
+        context.Response.StatusCode = StatusCodes.Status499ClientClosedRequest;
+    }
+    catch (IOException) when (context.RequestAborted.IsCancellationRequested)
+    {
+        // Connection reset while reading the request body.
+        context.Response.StatusCode = StatusCodes.Status499ClientClosedRequest;
+    }
+    catch (BadHttpRequestException exception)
+    {
+        if (context.Response.HasStarted)
+        {
+            context.Abort();
+            return;
+        }
+
+        context.Response.StatusCode = exception.StatusCode;
+        await context.Response.WriteAsJsonAsync(new { error = "The request could not be read." }, context.RequestAborted);
     }
     catch (Exception exception)
     {
@@ -112,6 +134,62 @@ app.MapPut("/api/upload", async (HttpContext context, IFileStorage fileStorage) 
         path, context.Request.Body, size, string.IsNullOrEmpty(hashHeader) ? null : hashHeader, overwrite, context.RequestAborted);
     context.Response.Headers["X-File-Sha256"] = result.Sha256;
     return Results.Ok(result);
+});
+
+app.MapPost("/api/upload/chunked/init", async (ChunkedInitRequest request, IFileStorage fileStorage, HttpContext context) =>
+{
+    var result = await fileStorage.InitChunkedUploadAsync(
+        request.Path ?? string.Empty, request.Size, request.ChunkSize, request.Overwrite, context.RequestAborted);
+    // If the client disconnects before the init response is complete, drop the fresh session so its
+    // temporary file is not orphaned. The registration is disposed once the response completes normally.
+    var abortedRegistration = context.RequestAborted.Register(() => fileStorage.CancelChunkedUpload(result.UploadId));
+    context.Response.OnCompleted(() =>
+    {
+        abortedRegistration.Dispose();
+        return Task.CompletedTask;
+    });
+    return Results.Ok(new { uploadId = result.UploadId, chunkSize = result.ChunkSize, chunkCount = result.ChunkCount });
+});
+
+app.MapPut("/api/upload/chunked/{uploadId}/part", async (string uploadId, HttpContext context, IFileStorage fileStorage) =>
+{
+    var bodySizeFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (bodySizeFeature is { IsReadOnly: false })
+    {
+        bodySizeFeature.MaxRequestBodySize = null;
+    }
+
+    var indexValue = context.Request.Query["index"].ToString();
+    if (!int.TryParse(indexValue, NumberStyles.None, CultureInfo.InvariantCulture, out var index))
+    {
+        throw new StorageException(StatusCodes.Status400BadRequest, "A valid chunk index is missing.");
+    }
+
+    var result = await fileStorage.WriteChunkAsync(
+        uploadId, index, context.Request.Body, context.Request.ContentLength, context.RequestAborted);
+    return Results.Ok(new { index = result.Index, received = result.Received });
+});
+
+app.MapPost("/api/upload/chunked/{uploadId}/complete", async (string uploadId, HttpContext context, IFileStorage fileStorage) =>
+{
+    try
+    {
+        var result = await fileStorage.CompleteChunkedUploadAsync(uploadId, context.RequestAborted);
+        context.Response.Headers["X-File-Sha256"] = result.Sha256;
+        return Results.Ok(result);
+    }
+    catch (ChunkedUploadIncompleteException exception)
+    {
+        return Results.Json(
+            new { error = exception.Message, missing = exception.Missing },
+            statusCode: StatusCodes.Status422UnprocessableEntity);
+    }
+});
+
+app.MapDelete("/api/upload/chunked/{uploadId}", (string uploadId, IFileStorage fileStorage) =>
+{
+    fileStorage.CancelChunkedUpload(uploadId);
+    return Results.NoContent();
 });
 
 app.MapPost("/api/folders", (CreateFolderRequest request, IFileStorage fileStorage) =>
@@ -366,6 +444,8 @@ internal static class RequestLogger
         _ => ConsoleColor.Red
     };
 }
+
+public sealed record ChunkedInitRequest(string? Path, long Size, int ChunkSize, bool Overwrite);
 
 public sealed record ConflictRequest(IReadOnlyList<string>? Paths);
 

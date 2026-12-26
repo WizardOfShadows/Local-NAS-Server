@@ -1,9 +1,12 @@
 // Web Worker that computes SHA-256 of a File/Blob in chunks without blocking the UI thread.
-// A fast pure-JS incremental implementation is used because crypto.subtle is unavailable on
-// plain http:// origins outside localhost/HTTPS (typical LAN NAS setups).
+// One reusable worker instance handles jobs one at a time; every job carries a jobId so the
+// page can match results and cancel a running job. Small files on secure origins (localhost or
+// HTTPS) use the hardware crypto.subtle digest, while large files and plain HTTP LAN origins
+// fall back to an optimized incremental JavaScript implementation.
 
-const CHUNK_SIZE = 4 * 1024 * 1024; // Read and hash 4 MB at a time.
-const PROGRESS_INTERVAL = CHUNK_SIZE * 8; // Throttle progress messages to keep the channel quiet.
+const CHUNK_SIZE = 2 * 1024 * 1024; // Read and hash 2 MB at a time, then yield to the event loop.
+const PROGRESS_INTERVAL = 8 * 1024 * 1024; // Throttle progress messages to keep the channel quiet.
+const SUBTLE_SIZE_LIMIT = 32 * 1024 * 1024; // Hardware digest is only used for relatively small files.
 
 function createSha256() {
   const constants = new Uint32Array([
@@ -17,23 +20,22 @@ function createSha256() {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
   ]);
   const state = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  // Allocated once per hash instance: processBlock never allocates on the hot path.
+  const words = new Uint32Array(64);
   const buffer = new Uint8Array(64);
   let bufferLength = 0;
-  let totalBytes = 0n;
-
-  function rotateRight(value, count) {
-    return (value >>> count) | (value << (32 - count));
-  }
+  let totalBytes = 0;
 
   function processBlock(bytes, offset) {
-    const words = new Uint32Array(64);
-    const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 64);
-    for (let index = 0; index < 16; index++) words[index] = view.getUint32(index * 4, false);
+    for (let index = 0; index < 16; index++) {
+      const position = offset + (index << 2);
+      words[index] = ((bytes[position] << 24) | (bytes[position + 1] << 16) | (bytes[position + 2] << 8) | bytes[position + 3]) >>> 0;
+    }
     for (let index = 16; index < 64; index++) {
       const x = words[index - 15];
       const y = words[index - 2];
-      const sigma0 = rotateRight(x, 7) ^ rotateRight(x, 18) ^ (x >>> 3);
-      const sigma1 = rotateRight(y, 17) ^ rotateRight(y, 19) ^ (y >>> 10);
+      const sigma0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const sigma1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
       words[index] = (words[index - 16] + sigma0 + words[index - 7] + sigma1) >>> 0;
     }
 
@@ -46,10 +48,10 @@ function createSha256() {
     let g = state[6];
     let h = state[7];
     for (let index = 0; index < 64; index++) {
-      const sum1 = rotateRight(e, 6) ^ rotateRight(e, 11) ^ rotateRight(e, 25);
+      const sum1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
       const choose = (e & f) ^ (~e & g);
       const temp1 = (h + sum1 + choose + constants[index] + words[index]) >>> 0;
-      const sum0 = rotateRight(a, 2) ^ rotateRight(a, 13) ^ rotateRight(a, 22);
+      const sum0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
       const majority = (a & b) ^ (a & c) ^ (b & c);
       const temp2 = (sum0 + majority) >>> 0;
       h = g;
@@ -73,7 +75,7 @@ function createSha256() {
 
   function update(data) {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    totalBytes += BigInt(bytes.byteLength);
+    totalBytes += bytes.byteLength;
     let offset = 0;
     if (bufferLength) {
       const copied = Math.min(64 - bufferLength, bytes.length);
@@ -100,40 +102,106 @@ function createSha256() {
     const tail = new Uint8Array(paddingLength);
     tail.set(buffer.subarray(0, bufferLength));
     tail[bufferLength] = 0x80;
-    const bitLength = totalBytes * 8n;
-    const view = new DataView(tail.buffer);
-    view.setUint32(paddingLength - 8, Number((bitLength >> 32n) & 0xffffffffn), false);
-    view.setUint32(paddingLength - 4, Number(bitLength & 0xffffffffn), false);
+    const bitLength = BigInt(totalBytes) * 8n;
+    for (let index = 0; index < 8; index++) {
+      tail[paddingLength - 8 + index] = Number((bitLength >> BigInt(56 - index * 8)) & 0xffn);
+    }
     for (let offset = 0; offset < paddingLength; offset += 64) processBlock(tail, offset);
-    return [...state].map(value => value.toString(16).padStart(8, '0')).join('');
+    let hex = '';
+    for (let index = 0; index < 8; index++) hex += state[index].toString(16).padStart(8, '0');
+    return hex;
   }
 
   return { update, digestHex };
 }
 
-self.onmessage = async event => {
-  const file = event.data?.file;
-  if (!(file instanceof Blob)) {
-    self.postMessage({ type: 'error', message: 'No file received by the hash worker.' });
+let activeJob = null;
+
+function yieldToEventLoop() {
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+async function hashWithSubtle(file, job) {
+  const subtle = self.crypto?.subtle;
+  if (!subtle) return null;
+  self.postMessage({ type: 'progress', jobId: job.id, loaded: 0, total: file.size });
+  const buffer = await file.arrayBuffer();
+  if (job.cancelled) return null;
+  const digest = await subtle.digest('SHA-256', buffer);
+  if (job.cancelled) return null;
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function hashIncremental(file, job) {
+  const hash = createSha256();
+  let offset = 0;
+  let lastProgressPost = 0;
+  while (offset < file.size) {
+    if (job.cancelled) return null;
+    const chunk = await file.slice(offset, Math.min(file.size, offset + CHUNK_SIZE)).arrayBuffer();
+    if (job.cancelled) return null;
+    if (!chunk.byteLength) break;
+    hash.update(new Uint8Array(chunk));
+    offset += chunk.byteLength;
+    if (offset - lastProgressPost >= PROGRESS_INTERVAL || offset >= file.size) {
+      lastProgressPost = offset;
+      self.postMessage({ type: 'progress', jobId: job.id, loaded: offset, total: file.size });
+    }
+    // Give the event loop a turn between chunks: cancellation messages arrive promptly and the
+    // worker does not compete with uploads or the UI on slower mobile devices.
+    await yieldToEventLoop();
+  }
+  return hash.digestHex();
+}
+
+async function runJob(jobId, file) {
+  const job = { id: jobId ?? null, cancelled: false };
+  activeJob = job;
+  try {
+    let sha256 = null;
+    if (file.size <= SUBTLE_SIZE_LIMIT) {
+      try {
+        sha256 = await hashWithSubtle(file, job);
+      } catch {
+        sha256 = null; // Fall back to the incremental implementation.
+      }
+    }
+    if (job.cancelled) {
+      self.postMessage({ type: 'cancelled', jobId: job.id });
+      return;
+    }
+    if (!sha256) {
+      sha256 = await hashIncremental(file, job);
+    }
+    if (job.cancelled || !sha256) {
+      self.postMessage({ type: 'cancelled', jobId: job.id });
+      return;
+    }
+    self.postMessage({ type: 'done', jobId: job.id, sha256 });
+  } catch (error) {
+    self.postMessage({ type: 'error', jobId: job.id, message: error?.message || 'Failed to compute the checksum.' });
+  } finally {
+    if (activeJob === job) activeJob = null;
+  }
+}
+
+self.onmessage = event => {
+  const data = event.data || {};
+  if (data.type === 'cancel') {
+    if (activeJob && (data.jobId === undefined || data.jobId === null || data.jobId === activeJob.id)) {
+      activeJob.cancelled = true;
+    }
     return;
   }
 
-  try {
-    const hash = createSha256();
-    let offset = 0;
-    let lastProgressPost = 0;
-    while (offset < file.size) {
-      const chunk = await file.slice(offset, Math.min(file.size, offset + CHUNK_SIZE)).arrayBuffer();
-      if (!chunk.byteLength) break;
-      hash.update(new Uint8Array(chunk));
-      offset += chunk.byteLength;
-      if (offset - lastProgressPost >= PROGRESS_INTERVAL || offset >= file.size) {
-        lastProgressPost = offset;
-        self.postMessage({ type: 'progress', loaded: offset, total: file.size });
-      }
-    }
-    self.postMessage({ type: 'done', sha256: hash.digestHex() });
-  } catch (error) {
-    self.postMessage({ type: 'error', message: error?.message || 'Failed to compute the checksum.' });
+  const file = data.file;
+  if (!(file instanceof Blob)) {
+    self.postMessage({ type: 'error', jobId: data.jobId ?? null, message: 'No file received by the hash worker.' });
+    return;
   }
+  if (activeJob) {
+    self.postMessage({ type: 'error', jobId: data.jobId ?? null, message: 'The hash worker is busy.' });
+    return;
+  }
+  void runJob(data.jobId ?? null, file);
 };
