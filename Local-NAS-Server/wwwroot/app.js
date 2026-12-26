@@ -47,6 +47,9 @@ let currentUploadPath = '';
 let isOnline = true;
 let isUploading = false;
 let cancelAllRequested = false;
+let hasCompletedUploads = false;
+let sessionAbortController = null;
+const connectionWaiters = new Set();
 let activeBatch = [];
 let currentRecord = null;
 let pausedRecord = null;
@@ -585,6 +588,8 @@ function createActivityRecord(entry, batchId) {
     attempts: 0,
     xhr: null,
     hashWorker: null,
+    cancelController: new AbortController(),
+    overwrite: false,
     cancelReason: null,
     activityElement: null,
     folderGroup: null
@@ -878,6 +883,7 @@ function cancelRecord(record) {
   if (['done', 'skipped', 'error', 'cancelled'].includes(record.state)) return;
   record.cancelReason = 'file';
   record.state = 'cancelled';
+  record.cancelController?.abort();
   record.xhr?.abort();
   stopClientHashWorker(record);
   removeRecordFromQueue(record);
@@ -889,6 +895,8 @@ function cancelRecord(record) {
 function cancelAllUploads() {
   if (!isUploading) return;
   cancelAllRequested = true;
+  sessionAbortController?.abort();
+  for (const record of activeBatch) record.cancelController?.abort();
   if (currentRecord) {
     currentRecord.cancelReason = 'all';
     currentRecord.xhr?.abort();
@@ -897,18 +905,27 @@ function cancelAllUploads() {
   elements.cancelUpload.disabled = true;
 }
 
-// Scheduling delay based on MessageChannel instead of setTimeout/setInterval, because browsers
-// aggressively throttle timers in background tabs (e.g. when a mobile screen is locked).
-function untimedDelay(milliseconds) {
+// Standard cancellable timer delay: setTimeout sleeps without consuming CPU and wakes
+// immediately when the signal is aborted.
+function cancellableDelay(milliseconds, signal) {
   return new Promise(resolve => {
-    const startedAt = performance.now();
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => {
-      const remaining = milliseconds - (performance.now() - startedAt);
-      if (remaining > 0) channel.port2.postMessage(null);
-      else resolve();
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
+
+    let settled = false;
+    let timer = 0;
+    const finish = completed => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(completed);
     };
-    channel.port2.postMessage(null);
+    const onAbort = () => finish(false);
+    timer = window.setTimeout(() => finish(true), milliseconds);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -965,12 +982,13 @@ function setRecordState(record, state) {
   updateGlobalProgress();
 }
 
-function uploadWithProgress(record) {
+function uploadWithProgress(record, overwrite) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     record.xhr = xhr;
-    // overwrite=true keeps silent integrity retries and re-transmissions from hitting 409 Conflict.
-    xhr.open('PUT', `/api/upload?path=${encodeURIComponent(record.targetPath)}&overwrite=true`);
+    // overwrite=true is requested only for explicit conflict decisions and automatic retries.
+    const overwriteQuery = overwrite ? '&overwrite=true' : '';
+    xhr.open('PUT', `/api/upload?path=${encodeURIComponent(record.targetPath)}${overwriteQuery}`);
     xhr.setRequestHeader('X-File-Size', String(record.size));
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.responseType = 'json';
@@ -1041,6 +1059,7 @@ function markOnline() {
   document.body.classList.remove('is-offline');
   elements.connectionBanner.hidden = true;
   elements.stateLabel.textContent = 'Connected';
+  for (const notify of [...connectionWaiters]) notify();
 }
 
 // Re-checks server availability immediately when the tab becomes visible again or the browser reports connectivity.
@@ -1050,11 +1069,102 @@ async function probeConnection() {
   else markOffline();
 }
 
-// Waits until the connection is restored or the queue cancellation is requested. Uses a MessageChannel-based
-// delay so the upload loop keeps working in background tabs where browsers throttle timers aggressively.
-async function waitForConnection() {
-  while (!isOnline && !cancelAllRequested) await untimedDelay(500);
-  return isOnline && !cancelAllRequested;
+// Waits until connectivity is restored or the upload session is cancelled. Relies on window
+// online and document visibilitychange events, plus a rare 5-second fallback probe while the
+// tab is visible; all listeners and timers are removed before the promise settles.
+function waitForConnection(signal) {
+  if (cancelAllRequested || signal?.aborted) return Promise.resolve(false);
+  if (isOnline) return Promise.resolve(true);
+
+  return new Promise(resolve => {
+    let settled = false;
+    let fallbackTimer = null;
+    let probeInFlight = false;
+
+    function clearFallback() {
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    }
+
+    function cleanup() {
+      connectionWaiters.delete(onRestored);
+      window.removeEventListener('online', onConnectionEvent);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      signal?.removeEventListener('abort', onCancel);
+      clearFallback();
+    }
+
+    function finish(result) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    }
+
+    function onRestored() {
+      finish(!cancelAllRequested && !signal?.aborted);
+    }
+
+    function onCancel() {
+      finish(false);
+    }
+
+    function scheduleFallback() {
+      clearFallback();
+      if (settled || cancelAllRequested || signal?.aborted || document.hidden) return;
+      fallbackTimer = window.setTimeout(() => {
+        fallbackTimer = null;
+        void checkConnection();
+      }, 5000);
+    }
+
+    async function checkConnection() {
+      if (settled) return;
+      if (cancelAllRequested || signal?.aborted) {
+        finish(false);
+        return;
+      }
+      if (isOnline) {
+        finish(true);
+        return;
+      }
+      if (probeInFlight) return;
+      probeInFlight = true;
+      try {
+        if (await pingServer()) markOnline();
+      } finally {
+        probeInFlight = false;
+      }
+      if (settled) return;
+      if (cancelAllRequested || signal?.aborted) finish(false);
+      else if (isOnline) finish(true);
+      else scheduleFallback();
+    }
+
+    function onConnectionEvent() {
+      if (!isOnline) void checkConnection();
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState !== 'visible') {
+        clearFallback();
+        return;
+      }
+      if (isOnline) {
+        finish(true);
+        return;
+      }
+      void checkConnection();
+    }
+
+    connectionWaiters.add(onRestored);
+    window.addEventListener('online', onConnectionEvent);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    signal?.addEventListener('abort', onCancel, { once: true });
+    scheduleFallback();
+  });
 }
 
 async function connectionMonitor() {
@@ -1076,6 +1186,7 @@ async function connectionMonitor() {
 function finishRecord(record) {
   if (record.state === 'done') return;
   record.state = 'done';
+  hasCompletedUploads = true;
   record.transferred = record.size;
   record.progress = 1;
   record.cancelReason = null;
@@ -1086,7 +1197,6 @@ function finishRecord(record) {
   releaseRecordFile(record);
   renderActivity();
   updateGlobalProgress();
-  window.dispatchEvent(new CustomEvent('nas:refresh-tree'));
 }
 
 function resetRecordForRetry(record) {
@@ -1102,10 +1212,11 @@ function resetRecordForRetry(record) {
 // streaming with the client hash calculated in parallel inside a Web Worker. A hash mismatch triggers silent
 // retries (up to MAX_VERIFY_RETRIES) that never notify the user until all attempts are exhausted.
 async function uploadRecord(record) {
+  let retryWithOverwrite = false;
   for (let attempt = 1; attempt <= 3; attempt++) {
     if (record.state === 'done') return true;
     if (record.cancelReason === 'file' || cancelAllRequested) return false;
-    if (!await waitForConnection()) return false;
+    if (!await waitForConnection(record.cancelController?.signal)) return false;
     if (record.state === 'done') return true;
     currentRecord = record;
     stopClientHashWorker(record); // Make sure no leftover worker from a previous attempt is running.
@@ -1128,7 +1239,10 @@ async function uploadRecord(record) {
           setRecordState(record, 'uploading');
         }
 
-        const payload = await uploadWithProgress(record);
+        // Request overwrite only for explicit conflict decisions and automatic retries
+        // (integrity retries, network retries after a dropped connection).
+        const overwrite = record.overwrite || retryWithOverwrite || attempt > 1 || verifyAttempt > 0;
+        const payload = await uploadWithProgress(record, overwrite);
         // The whole body has been delivered; show "Verifying…" while waiting for the worker digest.
         record.transferred = record.size;
         record.progress = 1;
@@ -1193,8 +1307,9 @@ async function uploadRecord(record) {
         record.progress = 0;
         updateActivityElement(record);
         updateGlobalProgress();
-        if (await waitForConnection()) {
+        if (await waitForConnection(record.cancelController?.signal)) {
           if (record.state === 'done') return true;
+          retryWithOverwrite = true;
           attempt--;
           continue;
         }
@@ -1212,8 +1327,9 @@ async function uploadRecord(record) {
         updateActivityElement(record);
         updateGlobalProgress();
         markOffline();
-        if (await waitForConnection()) {
+        if (await waitForConnection(record.cancelController?.signal)) {
           if (record.state === 'done') return true;
+          retryWithOverwrite = true;
           attempt--;
           continue;
         }
@@ -1239,8 +1355,8 @@ async function uploadRecord(record) {
       record.transferred = 0;
       record.progress = 0;
       updateActivityElement(record);
-      // Short backoff (1 s -> 2 s) that survives background-tab timer throttling.
-      await untimedDelay(1000 * (2 ** (attempt - 1)));
+      // Short backoff (1 s -> 2 s) with a cancellable timer that keeps CPU idle.
+      if (!await cancellableDelay(1000 * (2 ** (attempt - 1)), record.cancelController?.signal)) return false;
     }
   }
   return false;
@@ -1302,6 +1418,8 @@ async function startUpload() {
   if (isUploading || !queueEntries.length) return;
   isUploading = true;
   cancelAllRequested = false;
+  hasCompletedUploads = false;
+  sessionAbortController = new AbortController();
   transferStartedAt = 0;
   elements.cancelUpload.disabled = false;
   elements.progressPanel.hidden = false;
@@ -1319,7 +1437,7 @@ async function startUpload() {
   try {
     // No pre-upload hashing: files start transferring immediately and are verified in parallel.
     if (cancelAllRequested) return;
-    if (!await waitForConnection()) return;
+    if (!await waitForConnection(sessionAbortController.signal)) return;
     const conflictResponse = await postJson('/api/conflicts', {
       paths: activeBatch.filter(record => record.state === 'queued').map(record => record.targetPath)
     });
@@ -1349,6 +1467,9 @@ async function startUpload() {
         return;
       }
       skipConflicts = result?.action === 'skip';
+      if (result?.action === 'overwrite' || result?.action === 'overwrite-all') {
+        for (const record of conflicts) record.overwrite = true;
+      }
     }
 
     if (skipConflicts) {
@@ -1413,10 +1534,14 @@ async function startUpload() {
     }
     activeBatch = [];
     pausedRecord = null;
+    sessionAbortController = null;
     renderQueue();
     renderActivity();
     updateGlobalProgress();
-    window.dispatchEvent(new CustomEvent('nas:refresh-tree'));
+    if (hasCompletedUploads) {
+      hasCompletedUploads = false;
+      window.dispatchEvent(new CustomEvent('nas:refresh-tree'));
+    }
   }
 }
 

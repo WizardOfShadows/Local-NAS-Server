@@ -6,6 +6,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using Local_NAS_Server.Storage;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Hosting;
 
 Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -332,23 +333,13 @@ internal static class RequestLogger
     private static bool IsSilentEndpoint(PathString path) =>
         SilentSuccessEndpoints.Any(endpoint => string.Equals(path.Value, endpoint, StringComparison.OrdinalIgnoreCase));
 
-    // Standard HTTP reason phrases (ReasonPhrases is not a public API in ASP.NET Core; Kestrel omits
-    // reason phrases for HTTP/2+, so the console logger maps them locally).
-    private static readonly Dictionary<int, string> ReasonPhraseMap = new()
+    // Uses the public ASP.NET Core reason phrase table; Kestrel omits reason phrases for HTTP/2+,
+    // so the console logger maps them locally.
+    private static string GetReasonPhrase(int statusCode)
     {
-        [200] = "OK", [201] = "Created", [202] = "Accepted", [204] = "No Content", [206] = "Partial Content",
-        [301] = "Moved Permanently", [302] = "Found", [304] = "Not Modified", [307] = "Temporary Redirect", [308] = "Permanent Redirect",
-        [400] = "Bad Request", [401] = "Unauthorized", [403] = "Forbidden", [404] = "Not Found",
-        [405] = "Method Not Allowed", [406] = "Not Acceptable", [408] = "Request Timeout", [409] = "Conflict",
-        [410] = "Gone", [411] = "Length Required", [412] = "Precondition Failed", [413] = "Payload Too Large",
-        [414] = "URI Too Long", [415] = "Unsupported Media Type", [416] = "Range Not Satisfiable",
-        [422] = "Unprocessable Entity", [429] = "Too Many Requests",
-        [500] = "Internal Server Error", [501] = "Not Implemented", [502] = "Bad Gateway",
-        [503] = "Service Unavailable", [504] = "Gateway Timeout"
-    };
-
-    private static string GetReasonPhrase(int statusCode) =>
-        ReasonPhraseMap.TryGetValue(statusCode, out var phrase) ? phrase : $"Status {statusCode}";
+        var phrase = ReasonPhrases.GetReasonPhrase(statusCode);
+        return string.IsNullOrEmpty(phrase) ? $"Status {statusCode}" : phrase;
+    }
 
     private static string GetClientAddress(HttpContext context)
     {
