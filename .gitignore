@@ -361,3 +361,12 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Visual Studio Code
+.vscode/
+
+# Local NAS storage and temporary transfer files
+Files/
+.upload-*
+.chunked-*
+.nas-zip-*
