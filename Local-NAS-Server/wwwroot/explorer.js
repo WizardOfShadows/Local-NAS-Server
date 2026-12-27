@@ -11,8 +11,11 @@ const explorerElements = {
   refreshTree: document.querySelector('#refresh-tree')
 };
 
+const MAX_DIRECTORY_CACHE_ENTRIES = 100;
+const TREE_PAGE_SIZE = 100;
 const expandedFolders = new Set();
 const directoryCache = new Map();
+const renderedTreeNodes = new Map();
 let selectedPath = '';
 let refreshGeneration = 0;
 
@@ -20,11 +23,49 @@ function listingUrl(path) {
   return `/api/listing?path=${encodeURIComponent(path || '')}`;
 }
 
+function trimDirectoryCache() {
+  if (directoryCache.size <= MAX_DIRECTORY_CACHE_ENTRIES) return;
+  let excess = directoryCache.size - MAX_DIRECTORY_CACHE_ENTRIES;
+  for (const key of [...directoryCache.keys()]) {
+    if (excess <= 0) break;
+    if (key === '' || expandedFolders.has(key)) continue;
+    directoryCache.delete(key);
+    excess--;
+  }
+}
+
+function storeDirectoryListing(path, listing) {
+  if (directoryCache.has(path)) directoryCache.delete(path);
+  directoryCache.set(path, listing);
+  trimDirectoryCache();
+}
+
+function getCachedListing(path) {
+  if (!directoryCache.has(path)) return undefined;
+  const listing = directoryCache.get(path);
+  if (path !== '') {
+    directoryCache.delete(path);
+    directoryCache.set(path, listing);
+  }
+  return listing;
+}
+
 function setSelectedPath(path, render = true) {
   selectedPath = path || '';
   window.NasApp.setUploadPath(selectedPath);
   renderBreadcrumbs();
   if (render) renderTree();
+  else applyTreeSelection();
+}
+
+function applyTreeSelection() {
+  for (const row of explorerElements.tree.querySelectorAll('.tree-row.is-selected')) {
+    row.classList.remove('is-selected');
+  }
+  if (!selectedPath) return;
+  const node = renderedTreeNodes.get(selectedPath);
+  const row = node?.querySelector(':scope > .tree-row');
+  row?.classList.add('is-selected');
 }
 
 function renderBreadcrumbs() {
@@ -65,22 +106,69 @@ function updateStorageSummary(stats) {
   explorerElements.explorerCount.textContent = count;
 }
 
+function appendTreeChildPage(container, listing) {
+  for (const child of [...container.children]) {
+    if (child.classList.contains('tree-show-more')) child.remove();
+  }
+  const start = Number(container.dataset.renderedCount || '0');
+  const end = Math.min(listing.items.length, start + TREE_PAGE_SIZE);
+  for (let index = start; index < end; index++) {
+    container.append(renderItem(listing.items[index]));
+  }
+  container.dataset.renderedCount = String(end);
+  const remaining = listing.items.length - end;
+  if (remaining > 0) {
+    const showMore = document.createElement('button');
+    showMore.type = 'button';
+    showMore.className = 'show-more-button tree-show-more';
+    showMore.textContent = `Show more (${remaining} left)`;
+    showMore.addEventListener('click', event => {
+      event.stopPropagation();
+      appendTreeChildPage(container, listing);
+    });
+    container.append(showMore);
+  }
+}
+
+function createTreeChildren(path) {
+  const children = document.createElement('div');
+  children.className = 'tree-children';
+  children.setAttribute('role', 'group');
+  const listing = getCachedListing(path);
+  if (!listing) {
+    const loading = document.createElement('div');
+    loading.className = 'tree-empty-child';
+    loading.textContent = 'Loading…';
+    children.append(loading);
+  } else if (!listing.items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'tree-empty-child';
+    empty.textContent = 'Folder is empty';
+    children.append(empty);
+  } else {
+    children.dataset.renderedCount = '0';
+    appendTreeChildPage(children, listing);
+  }
+  return children;
+}
+
 function renderTree() {
-  const rootListing = directoryCache.get('');
+  const rootListing = getCachedListing('');
+  renderedTreeNodes.clear();
   explorerElements.tree.replaceChildren();
   if (!rootListing) {
     explorerElements.treeEmpty.hidden = true;
     return;
   }
   explorerElements.treeEmpty.hidden = rootListing.items.length > 0;
-  for (const item of rootListing.items) {
-    explorerElements.tree.append(renderItem(item));
-  }
+  explorerElements.tree.dataset.renderedCount = '0';
+  appendTreeChildPage(explorerElements.tree, rootListing);
 }
 
 function renderItem(item) {
   const node = document.createElement('div');
   node.className = 'tree-node';
+  if (item.isDirectory) node.dataset.path = item.path;
   const row = document.createElement('div');
   row.className = `tree-row${item.isDirectory && item.path === selectedPath ? ' is-selected' : ''}`;
   row.setAttribute('role', 'treeitem');
@@ -129,25 +217,9 @@ function renderItem(item) {
   row.append(actions);
   node.append(row);
 
-  if (item.isDirectory && expandedFolders.has(item.path)) {
-    const children = document.createElement('div');
-    children.className = 'tree-children';
-    children.setAttribute('role', 'group');
-    const listing = directoryCache.get(item.path);
-    if (!listing) {
-      const loading = document.createElement('div');
-      loading.className = 'tree-empty-child';
-      loading.textContent = 'Loading…';
-      children.append(loading);
-    } else if (!listing.items.length) {
-      const empty = document.createElement('div');
-      empty.className = 'tree-empty-child';
-      empty.textContent = 'Folder is empty';
-      children.append(empty);
-    } else {
-      for (const child of listing.items) children.append(renderItem(child));
-    }
-    node.append(children);
+  if (item.isDirectory) {
+    renderedTreeNodes.set(item.path, node);
+    if (expandedFolders.has(item.path)) node.append(createTreeChildren(item.path));
   }
   return node;
 }
@@ -178,22 +250,61 @@ function createButtonAction(title, text, action, extraClass = '') {
   return button;
 }
 
+function updateTreeNodeExpansion(path, expanded) {
+  const node = renderedTreeNodes.get(path);
+  if (!node) return;
+  const main = node.querySelector(':scope > .tree-row > .tree-main');
+  if (!main) return;
+  main.setAttribute('aria-expanded', String(expanded));
+  const toggle = main.querySelector('.tree-toggle');
+  if (toggle) toggle.textContent = expanded ? '▼' : '▶';
+}
+
+function unregisterTreeNodes(container) {
+  for (const node of container.querySelectorAll('.tree-node')) {
+    if (node.dataset.path) renderedTreeNodes.delete(node.dataset.path);
+  }
+}
+
 async function toggleFolder(path) {
   if (expandedFolders.has(path)) {
     expandedFolders.delete(path);
-    renderTree();
+    const node = renderedTreeNodes.get(path);
+    const children = node?.querySelector(':scope > .tree-children');
+    if (children) {
+      unregisterTreeNodes(children);
+      children.remove();
+    }
+    updateTreeNodeExpansion(path, false);
     return;
   }
+
   expandedFolders.add(path);
-  renderTree();
-  if (directoryCache.has(path)) return;
+  const node = renderedTreeNodes.get(path);
+  if (node) {
+    updateTreeNodeExpansion(path, true);
+    if (!node.querySelector(':scope > .tree-children')) {
+      node.append(createTreeChildren(path));
+    }
+  }
+  if (getCachedListing(path)) return;
   try {
     const listing = await window.NasApp.apiRequest(listingUrl(path));
-    directoryCache.set(path, listing);
-    renderTree();
+    storeDirectoryListing(path, listing);
+    if (!expandedFolders.has(path)) return;
+    const currentNode = renderedTreeNodes.get(path);
+    if (!currentNode || !currentNode.isConnected) return;
+    const existing = currentNode.querySelector(':scope > .tree-children');
+    if (existing) {
+      unregisterTreeNodes(existing);
+      existing.remove();
+    }
+    currentNode.append(createTreeChildren(path));
   } catch (error) {
     expandedFolders.delete(path);
-    renderTree();
+    updateTreeNodeExpansion(path, false);
+    const currentNode = renderedTreeNodes.get(path);
+    currentNode?.querySelector(':scope > .tree-children')?.remove();
     window.NasApp.toast(`Failed to open the folder: ${error.message}`, 'error');
   }
 }
@@ -205,7 +316,7 @@ async function refreshTree() {
     const rootListing = await window.NasApp.apiRequest(listingUrl(''));
     if (generation !== refreshGeneration) return;
     directoryCache.clear();
-    directoryCache.set('', rootListing);
+    storeDirectoryListing('', rootListing);
     updateStorageSummary(rootListing.stats);
 
     const paths = [...expandedFolders].sort((left, right) => left.length - right.length);
@@ -215,7 +326,7 @@ async function refreshTree() {
         const path = paths[nextIndex++];
         try {
           const listing = await window.NasApp.apiRequest(listingUrl(path));
-          if (generation === refreshGeneration) directoryCache.set(path, listing);
+          if (generation === refreshGeneration) storeDirectoryListing(path, listing);
         } catch (error) {
           if (error.status === 404) {
             expandedFolders.delete(path);
@@ -239,6 +350,7 @@ async function refreshTree() {
     if (generation !== refreshGeneration) return;
     explorerElements.treeLoading.hidden = true;
     if (!directoryCache.has('')) {
+      renderedTreeNodes.clear();
       explorerElements.tree.replaceChildren();
       explorerElements.treeEmpty.hidden = false;
     }

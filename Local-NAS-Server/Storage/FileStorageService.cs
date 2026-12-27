@@ -20,6 +20,7 @@ public interface IFileStorage
     Task<ChunkPartResult> WriteChunkAsync(string uploadId, int index, Stream input, long? declaredLength, CancellationToken cancellationToken);
     Task<UploadResult> CompleteChunkedUploadAsync(string uploadId, CancellationToken cancellationToken);
     bool CancelChunkedUpload(string uploadId);
+    void CleanupExpiredSessions();
     void CreateFolder(string? parentPath, string name);
     string Rename(string relativePath, string newName);
     void Delete(string relativePath);
@@ -60,6 +61,10 @@ public sealed class FileStorageService : IFileStorage
     private const int CopyBufferSize = 256 * 1024;
     private const int MinChunkSize = 256 * 1024;
     private const int MaxChunkSize = 32 * 1024 * 1024;
+    private const long FreeSpaceMarginBytes = 64L * 1024 * 1024;
+    private const int MaxVerifyBatchSize = 200;
+    private const int MaxActiveChunkedSessions = 16;
+    private const int StatsCacheTtlMilliseconds = 4000;
     private static readonly TimeSpan ChunkSessionTimeout = TimeSpan.FromMinutes(30);
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
         ? StringComparison.OrdinalIgnoreCase
@@ -73,6 +78,11 @@ public sealed class FileStorageService : IFileStorage
     private readonly string _root;
     private readonly string _rootPrefix;
     private readonly ConcurrentDictionary<string, ChunkedUploadSession> _chunkedSessions = new(StringComparer.Ordinal);
+    private readonly object _sessionLimitSync = new();
+    private readonly object _statsCacheSync = new();
+    private StorageStats? _cachedStats;
+    private long _cachedStatsTicks;
+    private long _statsCacheVersion;
     private long _lastSessionCleanupTicks;
 
     public FileStorageService(string rootPath)
@@ -113,7 +123,42 @@ public sealed class FileStorageService : IFileStorage
         }
     }
 
-    public StorageStats GetStats() => CalculateStats(_root);
+    public StorageStats GetStats()
+    {
+        long version;
+        lock (_statsCacheSync)
+        {
+            if (_cachedStats is not null
+                && Environment.TickCount64 - _cachedStatsTicks <= StatsCacheTtlMilliseconds)
+            {
+                return _cachedStats;
+            }
+
+            version = _statsCacheVersion;
+        }
+
+        var stats = CalculateStats(_root);
+        lock (_statsCacheSync)
+        {
+            if (version == _statsCacheVersion)
+            {
+                _cachedStats = stats;
+                _cachedStatsTicks = Environment.TickCount64;
+            }
+        }
+
+        return stats;
+    }
+
+    private void InvalidateStatsCache()
+    {
+        lock (_statsCacheSync)
+        {
+            _statsCacheVersion++;
+            _cachedStats = null;
+            _cachedStatsTicks = 0;
+        }
+    }
 
     public StorageListing GetListing(string? relativePath)
     {
@@ -125,15 +170,17 @@ public sealed class FileStorageService : IFileStorage
         }
 
         var items = new List<StorageItem>();
-        foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+        long totalBytes = 0;
+        long fileCount = 0;
+        foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
         {
-            var name = Path.GetFileName(entry);
+            var name = entry.Name;
             if (IsHiddenName(name))
             {
                 continue;
             }
 
-            var attributes = GetAttributes(entry);
+            var attributes = entry.Attributes;
             if ((attributes & FileAttributes.ReparsePoint) != 0)
             {
                 continue;
@@ -141,14 +188,17 @@ public sealed class FileStorageService : IFileStorage
 
             var childPath = CombineRelative(normalized, name);
             var clientPath = ToClientPath(childPath);
-            if ((attributes & FileAttributes.Directory) != 0)
+            if (entry is DirectoryInfo)
             {
-                var stats = CalculateStats(entry);
+                var stats = CalculateStats(entry.FullName);
+                totalBytes += stats.TotalBytes;
+                fileCount += stats.FileCount;
                 items.Add(new StorageItem(name, clientPath, true, stats.TotalBytes, stats.FileCount));
             }
-            else
+            else if (entry is FileInfo info)
             {
-                var info = new FileInfo(entry);
+                totalBytes += info.Length;
+                fileCount++;
                 items.Add(new StorageItem(name, clientPath, false, info.Length, 0));
             }
         }
@@ -159,7 +209,7 @@ public sealed class FileStorageService : IFileStorage
             return typeOrder != 0 ? typeOrder : StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
         });
 
-        return new StorageListing(ToClientPath(normalized), CalculateStats(directory), items);
+        return new StorageListing(ToClientPath(normalized), new StorageStats(totalBytes, fileCount), items);
     }
 
     public IReadOnlyList<string> FindConflicts(IEnumerable<string> relativePaths)
@@ -187,8 +237,14 @@ public sealed class FileStorageService : IFileStorage
         IEnumerable<FileVerification> files,
         CancellationToken cancellationToken)
     {
+        var fileList = files as IList<FileVerification> ?? files.ToList();
+        if (fileList.Count > MaxVerifyBatchSize)
+        {
+            throw new StorageException(StatusCodes.Status400BadRequest, "Too many files in a single verification request.");
+        }
+
         var results = new List<VerificationResult>();
-        foreach (var file in files)
+        foreach (var file in fileList)
         {
             var normalized = NormalizeRelativePath(file.Path);
             var fullPath = ResolvePath(normalized);
@@ -315,6 +371,7 @@ public sealed class FileStorageService : IFileStorage
             }
 
             File.Move(temporaryPath, destination, true);
+            InvalidateStatsCache();
             return new UploadResult(received, actualSha256);
         }
         finally
@@ -349,6 +406,14 @@ public sealed class FileStorageService : IFileStorage
         }
 
         RemoveExpiredSessions();
+        lock (_sessionLimitSync)
+        {
+            if (_chunkedSessions.Count >= MaxActiveChunkedSessions)
+            {
+                throw new StorageException(StatusCodes.Status429TooManyRequests, "Too many active upload sessions.");
+            }
+        }
+
         var destination = ResolvePath(normalized);
         var relativeDirectory = Path.GetDirectoryName(normalized) ?? string.Empty;
         EnsureDirectoryChain(relativeDirectory);
@@ -362,6 +427,10 @@ public sealed class FileStorageService : IFileStorage
         {
             throw new StorageException(StatusCodes.Status409Conflict, "A file with this name already exists.");
         }
+
+        EnsureSufficientFreeSpace(
+            AddMargin(size),
+            "Not enough free disk space to start the upload.");
 
         var destinationDirectory = Path.GetDirectoryName(destination) ?? _root;
         var uploadId = Guid.NewGuid().ToString("N");
@@ -399,7 +468,17 @@ public sealed class FileStorageService : IFileStorage
             chunkCount,
             overwrite,
             stream);
-        _chunkedSessions[uploadId] = session;
+        lock (_sessionLimitSync)
+        {
+            if (_chunkedSessions.Count >= MaxActiveChunkedSessions)
+            {
+                session.DisposeAndDelete();
+                throw new StorageException(StatusCodes.Status429TooManyRequests, "Too many active upload sessions.");
+            }
+
+            _chunkedSessions[uploadId] = session;
+        }
+
         return Task.FromResult(new ChunkedUploadInitResult(uploadId, chunkSize, chunkCount));
     }
 
@@ -516,6 +595,7 @@ public sealed class FileStorageService : IFileStorage
             File.Move(session.TemporaryPath, destination, true);
             session.MarkFinalized();
             session.DisposeAndDelete();
+            InvalidateStatsCache();
             return new UploadResult(session.ExpectedSize, actualSha256);
         }
         catch
@@ -535,6 +615,8 @@ public sealed class FileStorageService : IFileStorage
         session.DisposeAndDelete();
         return true;
     }
+
+    public void CleanupExpiredSessions() => RemoveExpiredSessions();
 
     private void RemoveExpiredSessionsIfDue()
     {
@@ -582,6 +664,7 @@ public sealed class FileStorageService : IFileStorage
         }
 
         Directory.CreateDirectory(target);
+        InvalidateStatsCache();
     }
 
     public string Rename(string relativePath, string newName)
@@ -620,6 +703,7 @@ public sealed class FileStorageService : IFileStorage
             File.Move(source, target);
         }
 
+        InvalidateStatsCache();
         return ToClientPath(targetRelative);
     }
 
@@ -644,6 +728,8 @@ public sealed class FileStorageService : IFileStorage
         {
             throw new StorageException(StatusCodes.Status404NotFound, "Item not found.");
         }
+
+        InvalidateStatsCache();
     }
 
     public FileStream OpenRead(string relativePath)
@@ -671,6 +757,11 @@ public sealed class FileStorageService : IFileStorage
         {
             throw new StorageException(StatusCodes.Status404NotFound, "Folder not found.");
         }
+
+        var folderStats = CalculateStats(directory);
+        EnsureSufficientFreeSpace(
+            AddMargin(folderStats.TotalBytes),
+            "Not enough free disk space to create the archive.");
 
         var archiveRootName = Path.GetFileName(directory);
         var temporaryPath = Path.Combine(_root, $".nas-zip-{Guid.NewGuid():N}.tmp");
@@ -725,38 +816,65 @@ public sealed class FileStorageService : IFileStorage
     {
         long totalBytes = 0;
         long fileCount = 0;
-        var pending = new Stack<string>();
-        pending.Push(directory);
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(directory));
 
         while (pending.Count > 0)
         {
             var current = pending.Pop();
-            foreach (var entry in Directory.EnumerateFileSystemEntries(current))
+            foreach (var entry in current.EnumerateFileSystemInfos())
             {
-                if (IsHiddenName(Path.GetFileName(entry)))
+                if (IsHiddenName(entry.Name))
                 {
                     continue;
                 }
 
-                var attributes = GetAttributes(entry);
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
                 {
                     continue;
                 }
 
-                if ((attributes & FileAttributes.Directory) != 0)
+                if (entry is DirectoryInfo childDirectory)
                 {
-                    pending.Push(entry);
+                    pending.Push(childDirectory);
                 }
-                else
+                else if (entry is FileInfo file)
                 {
-                    totalBytes += new FileInfo(entry).Length;
+                    totalBytes += file.Length;
                     fileCount++;
                 }
             }
         }
 
         return new StorageStats(totalBytes, fileCount);
+    }
+
+    private static long AddMargin(long bytes) =>
+        bytes > long.MaxValue - FreeSpaceMarginBytes ? long.MaxValue : bytes + FreeSpaceMarginBytes;
+
+    private void EnsureSufficientFreeSpace(long requiredBytes, string message)
+    {
+        var root = Path.GetPathRoot(_root);
+        if (string.IsNullOrEmpty(root))
+        {
+            return;
+        }
+
+        long availableFreeSpace;
+        try
+        {
+            availableFreeSpace = new DriveInfo(root).AvailableFreeSpace;
+        }
+        catch (Exception exception) when (exception is IOException or NotSupportedException or UnauthorizedAccessException or ArgumentException)
+        {
+            Console.WriteLine($"Warning: unable to check free disk space for '{_root}': {exception.Message}");
+            return;
+        }
+
+        if (availableFreeSpace < requiredBytes)
+        {
+            throw new StorageException(StatusCodes.Status507InsufficientStorage, message);
+        }
     }
 
     private async Task AddDirectoryToZipAsync(

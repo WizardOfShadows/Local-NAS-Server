@@ -43,6 +43,7 @@ let localIdCounter = 0;
 let queueEntries = [];
 let queueByPath = new Map();
 let activityRecords = [];
+let prunedActivityRecordCount = 0;
 let currentUploadPath = '';
 let isOnline = true;
 let isUploading = false;
@@ -72,6 +73,8 @@ const MAX_PENDING_VERIFY_FILES = 16;
 const MAX_PENDING_VERIFY_BYTES = 256 * 1024 * 1024;
 
 const TERMINAL_STATES = new Set(['done', 'skipped', 'error', 'cancelled']);
+const MAX_ACTIVITY_RECORDS = 1000;
+const QUEUE_FILES_PAGE_SIZE = 100;
 
 // Background verification pipeline state.
 const verifyQueue = [];
@@ -605,8 +608,49 @@ function createQueueFileRow(entry) {
 }
 
 function renderQueueFiles(filesContainer, entries) {
-  for (const entry of entries) filesContainer.append(createQueueFileRow(entry));
+  let rendered = 0;
+  const renderNextPage = () => {
+    for (const child of [...filesContainer.children]) {
+      if (child.classList.contains('queue-show-more')) child.remove();
+    }
+    const liveIds = new Set(queueEntries.map(entry => entry.id));
+    const fragment = document.createDocumentFragment();
+    let added = 0;
+    while (rendered < entries.length && added < QUEUE_FILES_PAGE_SIZE) {
+      const entry = entries[rendered++];
+      if (!liveIds.has(entry.id)) continue;
+      fragment.append(createQueueFileRow(entry));
+      added++;
+    }
+    filesContainer.append(fragment);
+    let remaining = 0;
+    for (let index = rendered; index < entries.length; index++) {
+      if (liveIds.has(entries[index].id)) remaining++;
+    }
+    if (remaining > 0) {
+      const showMore = document.createElement('button');
+      showMore.type = 'button';
+      showMore.className = 'show-more-button queue-show-more';
+      showMore.textContent = `Show more (${remaining} left)`;
+      showMore.addEventListener('click', renderNextPage);
+      filesContainer.append(showMore);
+    }
+  };
   filesContainer.dataset.rendered = '1';
+  renderNextPage();
+}
+
+// Revokes blob preview URLs of a collapsed queue folder unless an active upload still uses them.
+function releaseCollapsedGroupPreviews(folderName) {
+  const activeEntryIds = new Set();
+  for (const record of activeBatch) {
+    if (!isTerminalState(record.state) && record.entry?.id) activeEntryIds.add(record.entry.id);
+  }
+  for (const entry of queueEntries) {
+    if (entry.folderName === folderName && !activeEntryIds.has(entry.id)) {
+      releasePreview(entry);
+    }
+  }
 }
 
 function renderQueue() {
@@ -664,6 +708,9 @@ function renderQueue() {
         toggle.textContent = '▶';
         toggle.setAttribute('aria-label', 'Expand folder');
         filesContainer.hidden = true;
+        releaseCollapsedGroupPreviews(folderName);
+        filesContainer.replaceChildren();
+        delete filesContainer.dataset.rendered;
       }
     });
     header.append(toggle, makeFolderIcon());
@@ -814,6 +861,7 @@ function updateFolderProgressElement(group) {
 function createFolderActivitySummary(group) {
   const row = document.createElement('div');
   row.className = 'activity-folder-summary';
+  row.dataset.folderGroupKey = `${group.batchId}:${group.name}`;
   const heading = document.createElement('div');
   heading.className = 'activity-folder-heading';
   heading.append(makeFolderIcon());
@@ -958,10 +1006,58 @@ function createActivityRecordRow(record) {
   return row;
 }
 
+function updateActivityCount() {
+  if (!activityRecords.length) {
+    elements.activityCount.textContent = prunedActivityRecordCount > 0 ? '0 transfers (older cleared)' : 'No transfers yet';
+    return;
+  }
+
+  const suffix = prunedActivityRecordCount > 0 ? ' (older cleared)' : '';
+  elements.activityCount.textContent = `${activityRecords.length} ${plural(activityRecords.length, 'transfer', 'transfers')}${suffix}`;
+}
+
+// Removes the oldest terminal records (and their DOM rows) above the configured cap.
+// Active/non-terminal records are never removed.
+function pruneActivityRecords() {
+  if (activityRecords.length <= MAX_ACTIVITY_RECORDS) return;
+  let excess = activityRecords.length - MAX_ACTIVITY_RECORDS;
+  const kept = [];
+  const affectedFolderKeys = new Set();
+  let removed = false;
+  for (const record of activityRecords) {
+    if (excess > 0 && isTerminalState(record.state)) {
+      if (record.entry?.folderName) {
+        affectedFolderKeys.add(`${record.batchId}:${record.entry.folderName}`);
+      }
+      releaseRecordFile(record);
+      pendingProgressRecords.delete(record);
+      const element = record.activityElement;
+      if (element) element.remove();
+      record.activityElement = null;
+      record.activityRefs = null;
+      excess--;
+      prunedActivityRecordCount++;
+      removed = true;
+      continue;
+    }
+    kept.push(record);
+  }
+  if (!removed) return;
+  activityRecords = kept;
+  for (const summary of elements.activityList.querySelectorAll('.activity-folder-summary')) {
+    const key = summary.dataset.folderGroupKey;
+    if (!key || !affectedFolderKeys.has(key)) continue;
+    const hasRecords = kept.some(record => record.entry?.folderName && `${record.batchId}:${record.entry.folderName}` === key);
+    if (!hasRecords) summary.remove();
+  }
+  updateActivityCount();
+  updateClearActivityButton();
+}
+
 function renderActivity() {
   const container = elements.activityList;
   container.replaceChildren();
-  elements.activityCount.textContent = activityRecords.length ? `${activityRecords.length} ${plural(activityRecords.length, 'transfer', 'transfers')}` : 'No transfers yet';
+  updateActivityCount();
   updateClearActivityButton();
   if (!activityRecords.length) {
     const empty = document.createElement('div');
@@ -1162,6 +1258,7 @@ function cancelRecord(record) {
   pendingProgressRecords.delete(record);
   updateActivityElement(record);
   updateGlobalProgress();
+  pruneActivityRecords();
   notifySessionWork();
 }
 
@@ -1866,6 +1963,7 @@ function finishRecord(record) {
   pendingProgressRecords.delete(record);
   updateActivityElement(record);
   updateGlobalProgress();
+  pruneActivityRecords();
 }
 
 // Sends a single record: one PUT for small files, parallel chunk PUTs for large files. When the
@@ -1921,6 +2019,7 @@ async function uploadRecord(record) {
         pendingProgressRecords.delete(record);
         updateActivityElement(record);
         updateGlobalProgress();
+        pruneActivityRecords();
         return false;
       }
       if (record.cancelReason === 'all' || cancelAllRequested) {
@@ -1982,6 +2081,7 @@ async function uploadRecord(record) {
         pendingProgressRecords.delete(record);
         updateActivityElement(record);
         updateGlobalProgress();
+        pruneActivityRecords();
         toast(`${record.entry.relativePath}: ${error.message}`, 'error');
         return false;
       }
@@ -1992,6 +2092,7 @@ async function uploadRecord(record) {
         pendingProgressRecords.delete(record);
         updateActivityElement(record);
         updateGlobalProgress();
+        pruneActivityRecords();
         toast(`${record.entry.relativePath}: failed to transfer the file after 3 attempts. ${error.message}`, 'error', 6500);
         return false;
       }
@@ -2083,6 +2184,7 @@ async function startUpload() {
   activeBatch = queueEntries.map(entry => createActivityRecord(entry, batchId));
   createFolderProgressGroups(activeBatch, batchId);
   activityRecords.push(...activeBatch);
+  pruneActivityRecords();
   renderActivity();
   renderQueue();
   transferTotalBytes = activeBatch.reduce((sum, record) => sum + record.size, 0);
@@ -2136,6 +2238,7 @@ async function startUpload() {
         updateActivityElement(record);
       }
       updateGlobalProgress();
+      pruneActivityRecords();
     }
 
     // Main send loop: files are sent strictly one after another, while completed uploads are
@@ -2185,6 +2288,7 @@ async function startUpload() {
         }
       }
       updateGlobalProgress();
+      pruneActivityRecords();
       toast(message, 'error', 6500);
     } else {
       markOffline();
@@ -2247,6 +2351,7 @@ async function startUpload() {
     // Queue rows and counters are already updated in place; only refresh the summary strip.
     updateQueueSummary();
     updateGlobalProgress();
+    pruneActivityRecords();
     updateClearActivityButton();
     if (hasCompletedUploads) {
       hasCompletedUploads = false;
@@ -2323,6 +2428,7 @@ function initUploadUi() {
   elements.clearActivity.addEventListener('click', () => {
     if (isUploading || !activityRecords.length) return;
     activityRecords = [];
+    prunedActivityRecordCount = 0;
     renderActivity();
   });
   // Auto-resume detection and Wake Lock re-acquisition when the tab becomes visible again.

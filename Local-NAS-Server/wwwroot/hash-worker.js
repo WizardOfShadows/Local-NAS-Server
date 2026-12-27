@@ -6,7 +6,7 @@
 
 const CHUNK_SIZE = 2 * 1024 * 1024; // Read and hash 2 MB at a time, then yield to the event loop.
 const PROGRESS_INTERVAL = 8 * 1024 * 1024; // Throttle progress messages to keep the channel quiet.
-const SUBTLE_SIZE_LIMIT = 32 * 1024 * 1024; // Hardware digest is only used for relatively small files.
+const SUBTLE_SIZE_LIMIT = 8 * 1024 * 1024; // Hardware digest is only used for small files; larger files stream to limit memory.
 
 function createSha256() {
   const constants = new Uint32Array([

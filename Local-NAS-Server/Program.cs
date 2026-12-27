@@ -29,6 +29,10 @@ await using var app = builder.Build();
 var storage = app.Services.GetRequiredService<IFileStorage>();
 storage.Initialize();
 
+const int MaxConcurrentZipOperations = 1;
+var zipSemaphore = new SemaphoreSlim(MaxConcurrentZipOperations, MaxConcurrentZipOperations);
+using var sessionCleanupCancellation = new CancellationTokenSource();
+
 // Lightweight HTTP access log: one structured console line per completed request.
 // Placed first so that 4xx/5xx responses are logged as well; the status code is read in finally.
 app.Use(async (context, next) =>
@@ -228,12 +232,20 @@ app.MapGet("/api/preview", (HttpContext context, IFileStorage fileStorage) =>
 
 app.MapGet("/api/zip", async (HttpContext context, IFileStorage fileStorage) =>
 {
-    var path = context.Request.Query["path"].ToString();
-    var folderName = string.IsNullOrEmpty(path) ? "Files" : GetLeafName(path);
-    var downloadName = $"{folderName}.zip";
-    var temporaryPath = await fileStorage.CreateTemporaryZipAsync(path, context.RequestAborted);
+    if (!zipSemaphore.Wait(0))
+    {
+        throw new StorageException(
+            StatusCodes.Status429TooManyRequests,
+            "Another archive download is already in progress. Try again shortly.");
+    }
+
+    string? temporaryPath = null;
     try
     {
+        var path = context.Request.Query["path"].ToString();
+        var folderName = string.IsNullOrEmpty(path) ? "Files" : GetLeafName(path);
+        var downloadName = $"{folderName}.zip";
+        temporaryPath = await fileStorage.CreateTemporaryZipAsync(path, context.RequestAborted);
         var archiveInfo = new FileInfo(temporaryPath);
         context.Response.ContentType = "application/zip";
         context.Response.ContentLength = archiveInfo.Length;
@@ -255,7 +267,12 @@ app.MapGet("/api/zip", async (HttpContext context, IFileStorage fileStorage) =>
     }
     finally
     {
-        fileStorage.DeleteTemporaryZip(temporaryPath);
+        if (temporaryPath is not null)
+        {
+            fileStorage.DeleteTemporaryZip(temporaryPath);
+        }
+
+        zipSemaphore.Release();
     }
 });
 
@@ -300,6 +317,7 @@ Console.CancelKeyPress += (_, eventArgs) =>
 };
 
 await app.StartAsync();
+var sessionCleanupTask = RunSessionCleanupAsync(storage, sessionCleanupCancellation.Token);
 var lanAddress = GetLanAddress();
 Console.WriteLine("Local NAS Server is running over HTTP.");
 Console.WriteLine(lanAddress is null
@@ -310,7 +328,31 @@ Console.WriteLine($"Storage folder: {storage.RootPath}");
 Console.WriteLine("Press Ctrl+C to stop.");
 
 await shutdownRequested.Task;
+sessionCleanupCancellation.Cancel();
 await app.StopAsync();
+await sessionCleanupTask;
+
+static async Task RunSessionCleanupAsync(IFileStorage storage, CancellationToken cancellationToken)
+{
+    using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+    try
+    {
+        while (await timer.WaitForNextTickAsync(cancellationToken))
+        {
+            try
+            {
+                storage.CleanupExpiredSessions();
+            }
+            catch (Exception exception)
+            {
+                Console.WriteLine($"Warning: scheduled upload session cleanup failed: {exception.Message}");
+            }
+        }
+    }
+    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+    {
+    }
+}
 
 static string? GetLanAddress()
 {

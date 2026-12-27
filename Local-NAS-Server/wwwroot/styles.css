@@ -193,6 +193,9 @@ h1 span { color: var(--accent); }
 .queue-group-header .group-meta { color: var(--text-muted); font-size: 10px; white-space: nowrap; }
 .queue-group-toggle { width: 18px; padding: 0; border: 0; background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 11px; }
 .queue-files { padding: 1px 9px 5px 16px; }
+.show-more-button { width: 100%; min-height: 32px; margin: 5px 0 3px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-subtle); color: var(--text-secondary); cursor: pointer; font-size: 11px; font-weight: 650; text-align: center; transition: background .16s ease, border-color .16s ease, color .16s ease; }
+.show-more-button:hover { border-color: var(--border-strong); background: var(--surface-selected); color: var(--accent-text); }
+.tree-show-more { min-height: 30px; margin: 3px 0 2px; }
 .queue-file-row { min-height: 43px; display: flex; align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid var(--border-subtle); }
 .queue-file-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
 .queue-file-text { min-width: 0; display: grid; gap: 2px; }
